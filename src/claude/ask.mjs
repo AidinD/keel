@@ -292,6 +292,76 @@ export function ask({
 }
 
 /**
+ * The failures that are about credentials rather than about the question.
+ *
+ * Passed through verbatim, Claude Code's own wording tells the person at the
+ * other end nothing they can act on. "Failed to authenticate: OAuth session
+ * expired and could not be refreshed" arrived in a note-taking app's summary
+ * button, where it reads as a fault in the app - and the machine's stored login
+ * being gone is not something the app can fix or even see.
+ *
+ * Matched narrowly, on the shapes that really are about signing in. A reason
+ * that says "signed out" about something else would be worse than the raw text,
+ * so anything unrecognised keeps the passthrough.
+ *
+ * A subscription session and a rejected key are separate messages because the
+ * thing to DO differs: one is a login, the other is a wrong or expired key, and
+ * telling somebody to log in when their key is wrong sends them somewhere that
+ * will not help.
+ */
+const SIGNED_OUT = [
+  'failed to authenticate',
+  'oauth session expired',
+  'could not be refreshed',
+  'not logged in',
+  'please run /login',
+  'run `claude auth login`'
+]
+
+const KEY_REJECTED = ['invalid x-api-key', 'invalid api key', 'authentication_error']
+
+/** At most this much of the original, so a banner stays readable. */
+const DETAIL_MAX = 140
+
+/**
+ * A failure, with an actionable first sentence where the cause is credentials.
+ *
+ * The original is kept in brackets either way. It is the only thing that
+ * distinguishes an expired session from something new that merely looks like
+ * one, and dropping it would make the next unfamiliar auth failure
+ * undiagnosable.
+ *
+ * @param {string} detail What Claude Code said.
+ * @param {string} prefix How to introduce it when it is not about credentials.
+ * @returns {AskResult}
+ */
+function failure(detail, prefix) {
+  const said = detail.trim()
+  const text = said.toLowerCase()
+  const shown = said.length > DETAIL_MAX ? `${said.slice(0, DETAIL_MAX)}…` : said
+
+  if (SIGNED_OUT.some((sign) => text.includes(sign))) {
+    return {
+      ok: false,
+      reason:
+        'Claude Code is signed out on this machine, so there is nothing to ask. ' +
+        'Run `claude auth login` in a terminal, then try again. ' +
+        `(it said: ${shown})`
+    }
+  }
+  if (KEY_REJECTED.some((sign) => text.includes(sign))) {
+    return {
+      ok: false,
+      reason:
+        'The API key Claude Code is using was rejected. Check ANTHROPIC_API_KEY, ' +
+        'or sign in with `claude auth login` and unset it. ' +
+        `(it said: ${shown})`
+    }
+  }
+  return { ok: false, reason: `${prefix}${said}` }
+}
+
+/**
  * Turn whatever the process printed into an answer or a reason.
  *
  * Split out and exported so the parsing can be tested without spawning
@@ -308,10 +378,12 @@ export function ask({
 export function readAnswer({ out, err, model, schema }) {
   if (out.trim() === '') {
     const tail = err.trim().split(/\r?\n/).slice(-3).join(' ')
-    return {
-      ok: false,
-      reason: tail === '' ? 'Claude Code printed nothing at all.' : `Claude Code failed: ${tail}`
+    if (tail === '') {
+      return { ok: false, reason: 'Claude Code printed nothing at all.' }
     }
+    // Credentials can fail here as readily as in the JSON below: a CLI that
+    // cannot authenticate may never get as far as printing a result.
+    return failure(tail, 'Claude Code failed: ')
   }
 
   /** @type {any} */
@@ -324,7 +396,7 @@ export function readAnswer({ out, err, model, schema }) {
 
   if (parsed?.is_error === true) {
     const detail = String(parsed.result ?? parsed.subtype ?? 'no detail')
-    return { ok: false, reason: `Claude Code reported an error: ${detail}` }
+    return failure(detail, 'Claude Code reported an error: ')
   }
 
   const value = schema ? parsed?.structured_output : parsed?.result

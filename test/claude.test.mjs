@@ -399,3 +399,86 @@ test('the model recorded is the one that answered, not the one asked for', () =>
   assert.equal(answer.ok, true)
   assert.equal(answer.model, 'claude-haiku-4-5-20251001')
 })
+
+/*
+ * Credentials, which are the failures the caller cannot fix and the person at
+ * the desk can.
+ *
+ * The wording matters because of where it ends up. "Failed to authenticate:
+ * OAuth session expired and could not be refreshed" arrived in a note-taking
+ * app's summary button, and read there as a fault in the app - the machine's
+ * stored login being gone is not something a consumer can see, let alone fix.
+ * So an auth-shaped failure gets a first sentence that says what to do.
+ */
+test('a signed-out machine is reported as a login to do, not as an app error', () => {
+  const result = readAnswer({
+    out: JSON.stringify({
+      is_error: true,
+      result: 'Failed to authenticate: OAuth session expired and could not be refreshed'
+    }),
+    err: '',
+    model: 'x',
+    schema: false
+  })
+  assert.equal(result.ok, false)
+  assert.match(result.reason, /signed out/)
+  assert.match(result.reason, /claude auth login/)
+  // The original is kept: it is the only thing that separates an expired
+  // session from something new that merely looks like one.
+  assert.match(result.reason, /OAuth session expired/)
+})
+
+test('and the same when it arrives on stderr with nothing on stdout', () => {
+  // A CLI that cannot authenticate may never get as far as printing a result,
+  // so both failure paths have to recognise it.
+  const result = readAnswer({
+    out: '',
+    err: 'Failed to authenticate: OAuth session expired and could not be refreshed',
+    model: 'x',
+    schema: false
+  })
+  assert.match(result.reason, /claude auth login/)
+})
+
+test('a rejected key is a different message, because the fix is different', () => {
+  // Telling somebody to log in when their key is wrong sends them somewhere
+  // that will not help.
+  const result = readAnswer({
+    out: JSON.stringify({
+      is_error: true,
+      result: 'API Error: 401 {"error":{"type":"authentication_error","message":"invalid x-api-key"}}'
+    }),
+    err: '',
+    model: 'x',
+    schema: false
+  })
+  assert.match(result.reason, /API key/)
+  assert.match(result.reason, /ANTHROPIC_API_KEY/)
+  assert.doesNotMatch(result.reason, /signed out/)
+})
+
+test('anything else keeps the passthrough', () => {
+  // Narrow on purpose: a reason that says "signed out" about something else
+  // would be worse than the raw text.
+  const result = readAnswer({
+    out: JSON.stringify({ is_error: true, result: 'Prompt is too long' }),
+    err: '',
+    model: 'x',
+    schema: false
+  })
+  assert.equal(result.reason, 'Claude Code reported an error: Prompt is too long')
+})
+
+test('a very long detail is cut rather than filling the window', () => {
+  const result = readAnswer({
+    out: JSON.stringify({
+      is_error: true,
+      result: 'Failed to authenticate: ' + 'x'.repeat(400)
+    }),
+    err: '',
+    model: 'x',
+    schema: false
+  })
+  assert.ok(result.reason.length < 320, `reason was ${result.reason.length} chars`)
+  assert.match(result.reason, /…\)$/)
+})
