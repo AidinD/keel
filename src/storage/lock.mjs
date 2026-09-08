@@ -274,7 +274,14 @@ export function acquireLock(filePath) {
           'utf8'
         )
       } catch {
-        // Held anyway, just anonymously.
+        // HELD ANYWAY, AND SAID SO IN THE RETURN VALUE. Returning the nonce here was the bug:
+        // stillOurs treats a hold as anonymous only when the nonce is ABSENT, so a nonce that
+        // no claim on disk can match made that accommodation unreachable. Release then read a
+        // missing claim, concluded somebody had taken the lock over, printed that, and left the
+        // directory behind - a false statement and a leaked lock, from a hold that was fine.
+        // Reported by Helm's concurrency check as an unexplained warning under suite load
+        // (2026-09-07) and reproduced by removing the claim after acquiring.
+        return { lockPath, nonce: null }
       }
       return { lockPath, nonce }
     } catch (error) {
@@ -468,21 +475,31 @@ function removeLockDir(lockPath) {
  * comment here used to claim.
  */
 /**
+ * Whose claim is in our lock directory: ours, somebody else's, or none at all.
+ *
+ * THREE STATES, because release has to say which happened and they are not the same event.
+ * "Somebody else's nonce is in there" is a takeover: another writer judged this lock abandoned
+ * and took it. "No claim at all" is not - the claim was removed, or was never written. Saying
+ * "taken over" for both was a message that read as an explanation while describing something
+ * that had not necessarily happened.
+ *
  * @param {{ lockPath: string | null, nonce?: string | null }} lock
- * @returns {boolean}
+ * @returns {'ours' | 'theirs' | 'none'}
  */
-function stillOurs(lock) {
+function claimState(lock) {
   if (lock.lockPath === null) {
-    return false
+    return 'none'
   }
   if (!lock.nonce) {
-    return true // anonymous hold (the claim could not be written) - nothing better to go on
+    return 'ours' // anonymous hold - the claim could not be written, and nothing else holds it
   }
+  let owner = null
   try {
-    return JSON.parse(fs.readFileSync(path.join(lock.lockPath, OWNER_FILE), 'utf8')).nonce === lock.nonce
+    owner = JSON.parse(fs.readFileSync(path.join(lock.lockPath, OWNER_FILE), 'utf8'))
   } catch {
-    return false // no claim, or someone else's - not ours to delete
+    return 'none'
   }
+  return owner?.nonce === lock.nonce ? 'ours' : 'theirs'
 }
 
 /**
@@ -495,10 +512,22 @@ export function releaseLock(lock) {
   if (!lock || lock.lockPath === null) {
     return
   }
-  if (!stillOurs(lock)) {
+  const state = claimState(lock)
+  if (state === 'theirs') {
     process.stderr.write(
-      `WARNING: the write lock at ${lock.lockPath} is no longer ours - it was taken over mid-write, ` +
-        `so it is being left alone rather than deleted out from under its new holder.\n`
+      `WARNING: the write lock at ${lock.lockPath} carries another writer's claim - it was taken over ` +
+        `mid-write, so it is being left alone rather than deleted out from under its new holder.\n`
+    )
+    return
+  }
+  if (state === 'none') {
+    // The claim we wrote is gone while the directory is not. Somebody removed it, or a breaker
+    // took the directory and a new holder has not claimed it yet. Left alone for the same
+    // reason as a takeover - it may not be ours - but NOT described as one, because nothing
+    // here shows that anybody took it.
+    process.stderr.write(
+      `WARNING: the write lock at ${lock.lockPath} has no claim in it any more - ours is gone and ` +
+        `nobody else's is there, so it is being left alone rather than deleted on a guess.\n`
     )
     return
   }

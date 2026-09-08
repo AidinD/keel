@@ -280,6 +280,84 @@ test('a taken-over holder does not delete the new holder`s lock on its way out',
   rmSync(first.lockPath, { recursive: true, force: true })
 })
 
+test('a hold whose claim could not be written is anonymous, and releases its own lock', () => {
+  // THE BUG THIS CLOSES. acquireLock writes the claim inside a try/catch and calls a failure
+  // "held anyway, just anonymously" - but it returned the nonce regardless, and the anonymous
+  // accommodation in release only applies when the nonce is ABSENT. So a hold whose claim never
+  // landed took the other branch: read a missing claim, conclude somebody had taken the lock
+  // over, print that, and leave the directory behind. A false statement and a leaked lock, from
+  // a hold that was working correctly.
+  //
+  // Found from the other end: Helm's concurrency check reported an unexplained takeover warning
+  // under full suite load on 2026-09-07, with its data assertions passing. Removing the claim
+  // after acquiring reproduced it exactly.
+  const dir = scratch()
+  const target = join(dir, 'anonymous.json')
+
+  // THE CLAIM WRITE IS MADE TO FAIL, rather than the file being removed afterwards. A first
+  // version of this test deleted owner.json and then hand-built { nonce: null } to release -
+  // which exercises releaseLock and cannot see acquireLock's return value at all. Putting the
+  // old return back left it green, which is how it was caught: the mutation ran and nothing
+  // failed. A test that constructs the state it is supposed to be observing is not observing it.
+  const realWrite = fs.writeFileSync
+  fs.writeFileSync = (file, ...rest) => {
+    if (String(file).endsWith('owner.json')) {
+      const err = new Error('EPERM: simulated claim failure')
+      err.code = 'EPERM'
+      throw err
+    }
+    return realWrite(file, ...rest)
+  }
+  let lock
+  try {
+    lock = acquireLock(target)
+  } finally {
+    fs.writeFileSync = realWrite
+  }
+
+  assert.equal(lock.nonce, null, 'a hold whose claim could not be written must say so, or the anonymous branch is unreachable')
+  assert.equal(existsSync(lock.lockPath), true, 'while still holding the directory - the mkdir is what excludes')
+  assert.equal(existsSync(join(lock.lockPath, 'owner.json')), false, 'and there really is no claim in it')
+
+  releaseLock(lock)
+  assert.equal(
+    existsSync(lock.lockPath),
+    false,
+    'an anonymous holder owns its directory and must clean it up, or the lock leaks until the age rule breaks it'
+  )
+})
+
+test('a claim that has vanished is not reported as a takeover', () => {
+  // The two states are different events and the message has to say which. Somebody else's nonce
+  // means another writer took the lock. NO claim means the claim is gone - removed, or never
+  // written - and nothing about that shows anybody took anything. Both leave the directory
+  // alone; only one of them is a takeover.
+  const dir = scratch()
+  const target = join(dir, 'vanished.json')
+
+  const lock = acquireLock(target)
+  rmSync(join(lock.lockPath, 'owner.json'), { force: true })
+
+  const said = []
+  const original = process.stderr.write.bind(process.stderr)
+  process.stderr.write = (chunk) => {
+    said.push(String(chunk))
+    return true
+  }
+  try {
+    releaseLock(lock)
+  } finally {
+    process.stderr.write = original
+  }
+
+  const warning = said.join('')
+  assert.ok(warning.includes('no claim in it any more'), `it says the claim is gone (${warning.trim()})`)
+  assert.ok(!warning.includes('taken over'), 'and does not claim a takeover it cannot know happened')
+  assert.equal(existsSync(lock.lockPath), true, 'while still leaving the directory alone, because it may not be ours')
+
+  rmSync(lock.lockPath, { recursive: true, force: true })
+})
+
 test('anything that is not a lock directory degrades at once, instead of spinning', () => {
   // Reading a permission error as contention made a stray FILE at the lock path -
   // or an unwritable temp directory - spin for the whole wait and then fail, on
