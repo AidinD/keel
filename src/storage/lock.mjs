@@ -278,6 +278,9 @@ export function acquireLock(filePath) {
   const graceUntil = Date.now() + LOCK_TRANSIENT_GRACE_MS
   for (;;) {
     let staged = null
+    // Which step failed, because with a rename the errno alone can no longer say. See the
+    // branch below.
+    let publishing = false
     try {
       // PUBLISHED WITH ITS CLAIM ALREADY INSIDE, in one step, and that is the whole point of
       // staging. `mkdir` then write left a window in which a published lock directory existed
@@ -317,6 +320,7 @@ export function acquireLock(filePath) {
       }
       const claimed = stageClaim(lockPath, nonce)
       staged = claimed.path
+      publishing = true
       fs.renameSync(staged, lockPath)
       staged = null
       if (!claimed.written) {
@@ -359,6 +363,28 @@ export function acquireLock(filePath) {
       // either a holder who released a moment ago or a create that cannot succeed.
       const present = lockPathState(lockPath)
       const code = /** @type {NodeJS.ErrnoException} */ (error)?.code
+      // A FAILED PUBLISH IS CONTENTION, FULL STOP, and this branch is what a rename costs.
+      //
+      // With mkdir, contention announced itself as EEXIST - unambiguous, and exempt from any
+      // time limit for exactly that reason. Windows reports a contended RENAME as EPERM, which
+      // is also what an unwritable temp directory reports, so the discriminator that made EEXIST
+      // safe is gone. Under six-writer contention this degraded a worker to no lock at all after
+      // the 250ms grace, which is the data-loss window this module exists to close - caught by
+      // Helm's concurrency check on the first run after the change.
+      //
+      // The discriminator is recovered from WHICH STEP FAILED rather than from the errno. To
+      // reach the rename at all, this process just created a directory and wrote a file beside
+      // the lock path: the temp directory is demonstrably writable, so "no usable lock here" is
+      // excluded by construction. What is left is another writer, or a holder that released in
+      // between.
+      //
+      // Only the RELEASED case short-circuits. A directory still at the path is a live holder,
+      // and that has to fall through to the abandonment check and the deadline below - skipping
+      // them would spin forever against a lock nobody ever lets go of, which is a hang rather
+      // than a refused write.
+      if (publishing && present === 'absent') {
+        continue
+      }
       if (present === 'absent' && code === 'EEXIST') {
         // EEXIST IS POSITIVE EVIDENCE OF CONTENTION, and no time limit applies to
         // it. `mkdir` only reports EEXIST when something was at the path at that
