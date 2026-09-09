@@ -203,6 +203,23 @@ const couldBeReleaseInFlight = (code) => RELEASE_IN_FLIGHT_CODES.has(code ?? '')
 /** Warn once per lock directory, not once per write - a structural failure repeats forever. */
 const warnedAbout = new Set()
 
+/**
+ * Say that the write is going ahead without a lock, once per path.
+ *
+ * @param {string} lockPath
+ * @param {string} why
+ */
+function warnAboutUnusableLock(lockPath, why) {
+  if (warnedAbout.has(lockPath)) {
+    return
+  }
+  warnedAbout.add(lockPath)
+  process.stderr.write(
+    `WARNING: no usable write lock at ${lockPath} (${why}); ` +
+      `falling back to the change guard alone, which leaves a small window against another writer.\n`
+  )
+}
+
 /** The claim inside the lock directory: who holds it, and which hold this is. */
 const OWNER_FILE = 'owner.json'
 
@@ -260,28 +277,65 @@ export function acquireLock(filePath) {
   const deadline = Date.now() + LOCK_WAIT_MS
   const graceUntil = Date.now() + LOCK_TRANSIENT_GRACE_MS
   for (;;) {
+    let staged = null
     try {
-      fs.mkdirSync(lockPath)
-      // CLAIM IT IMMEDIATELY. The directory alone says "someone holds this"; the
-      // claim inside says who, which is what stops a waiter breaking a live hold
-      // and stops a release deleting a directory that is no longer ours. A failed
-      // claim is not fatal - the directory still excludes, and a lock with no
-      // readable claim falls back to the age rule below.
-      try {
-        fs.writeFileSync(
-          path.join(lockPath, OWNER_FILE),
-          JSON.stringify({ pid: process.pid, nonce, at: Date.now() }),
-          'utf8'
-        )
-      } catch {
-        // HELD ANYWAY, AND SAID SO IN THE RETURN VALUE. Returning the nonce here was the bug:
-        // stillOurs treats a hold as anonymous only when the nonce is ABSENT, so a nonce that
-        // no claim on disk can match made that accommodation unreachable. Release then read a
-        // missing claim, concluded somebody had taken the lock over, printed that, and left the
-        // directory behind - a false statement and a leaked lock, from a hold that was fine.
-        // Reported by Helm's concurrency check as an unexplained warning under suite load
-        // (2026-09-07) and reproduced by removing the claim after acquiring.
+      // PUBLISHED WITH ITS CLAIM ALREADY INSIDE, in one step, and that is the whole point of
+      // staging. `mkdir` then write left a window in which a published lock directory existed
+      // with no claim in it, and a waiter arriving in that window has nothing to ask about the
+      // holder - so it fell to the age rule, which cannot tell a writer that died between the
+      // two calls from one that was merely descheduled between them. Helm reproduced the
+      // consequence with no error injected at all, only a scheduling delay: a second writer was
+      // granted the lock 4ms after arriving, while the first was alive and inside its critical
+      // section, and both then held it.
+      //
+      // The window is not narrow enough to live with. It is two syscalls wide, and holds of 6 to
+      // 31 seconds were measured on this machine under ordinary suite load.
+      //
+      // So the claim is written into a staging directory first and the directory is renamed into
+      // place. A rename is the publish, so there is no instant at which the lock is visible and
+      // claimless, and the age rule below becomes unreachable for anything this build creates.
+      // NEVER PUBLISH OVER SOMETHING THAT IS NOT A LOCK, and this has to be asked before the
+      // rename rather than after it. Measured on this platform rather than taken from the POSIX
+      // manual page, because Node maps rename to MoveFileExW with MOVEFILE_REPLACE_EXISTING:
+      //
+      //     target absent .................. succeeds
+      //     target an EMPTY directory ...... refused, EPERM
+      //     target a directory with a claim  refused, EPERM
+      //     target a plain FILE ............ SUCCEEDS, and the file is gone
+      //
+      // The refusals are what makes this design work at all. The last line is what makes this
+      // check necessary: a stray file at the lock path would be destroyed by the publish, where
+      // the mkdir version degraded to the content guard and left it alone. Deleting something
+      // nobody asked us to delete is not a trade worth making for a lock.
+      //
+      // There is a gap between this look and the rename. It is the same gap the mkdir version
+      // had between its failure and its stat, and it costs the same thing: nothing, unless a
+      // file appears at the lock path in that window, which is not a thing that happens.
+      if (lockPathState(lockPath) === 'other') {
+        warnAboutUnusableLock(lockPath, 'something that is not a lock directory is at that path')
+        return { lockPath: null, nonce: null }
+      }
+      const claimed = stageClaim(lockPath, nonce)
+      staged = claimed.path
+      fs.renameSync(staged, lockPath)
+      staged = null
+      if (!claimed.written) {
+        // THE CLAIM COULD NOT BE WRITTEN, and the directory still excludes. This is the old
+        // anonymous hold, kept deliberately: the alternative is to publish nothing and run the
+        // write with NO lock, which trades a rare unreadable claim for the data-loss window this
+        // module exists to close. It is now the ONLY way a published lock can be claimless -
+        // which is what makes the age rule below both reachable and correct, instead of a
+        // routine two-syscall window it answered wrongly.
         return { lockPath, nonce: null }
+      }
+      // AND THEN CHECK WHOSE CLAIM IS ACTUALLY THERE, because rename is not the same refusal on
+      // every platform: Windows fails when the target exists, but POSIX SUCCEEDS when the target
+      // is an empty directory and silently replaces it. Every lock this build publishes is
+      // non-empty, so that only applies to a leftover from an older build - but two writers
+      // could then both "succeed" over the same empty directory. The claim on disk is the
+      // tie-breaker, and it costs one small read.
+      if (claimState({ lockPath, nonce }) !== 'ours') {
+        continue
       }
       return { lockPath, nonce }
     } catch (error) {
@@ -339,14 +393,10 @@ export function acquireLock(filePath) {
         continue
       }
       if (present !== 'directory') {
-        if (!warnedAbout.has(lockPath)) {
-          warnedAbout.add(lockPath)
-          process.stderr.write(
-            `WARNING: no usable write lock at ${lockPath} (${code ?? /** @type {Error} */ (error)?.message}` +
-              `${present === 'other' ? ', and something that is not a lock directory is at that path' : ''}); ` +
-              `falling back to the change guard alone, which leaves a small window against another writer.\n`
-          )
-        }
+        warnAboutUnusableLock(
+          lockPath,
+          `${code ?? /** @type {Error} */ (error)?.message}${present === 'other' ? ', and something that is not a lock directory is at that path' : ''}`
+        )
         return { lockPath: null, nonce: null }
       }
       // A real lock directory is there, so this is genuine contention. Break it only
@@ -363,6 +413,11 @@ export function acquireLock(filePath) {
       // Short and jittered: holders keep the lock for milliseconds, and two
       // waiters polling on the same schedule would keep arriving together.
       sleepSync(5 + Math.floor(Math.random() * 15))
+    } finally {
+      // A publish that lost the race leaves a staging directory nobody will ever look at again.
+      if (staged) {
+        removeLockDir(staged)
+      }
     }
   }
 }
@@ -405,19 +460,66 @@ function lockPathState(lockPath) {
  * @returns {boolean}
  */
 function lockIsAbandoned(lockPath) {
-  let owner = null
-  try {
-    owner = JSON.parse(fs.readFileSync(path.join(lockPath, OWNER_FILE), 'utf8'))
-  } catch {
-    // No claim, or an unreadable one - fall through to the age rule.
+  const claim = readClaim(path.join(lockPath, OWNER_FILE))
+  if (claim.state === 'read' && Number.isInteger(claim.owner?.pid)) {
+    return !processExists(claim.owner.pid)
   }
-  if (owner && Number.isInteger(owner.pid)) {
-    return !processExists(owner.pid)
+  if (claim.state === 'unreadable') {
+    // COULD NOT READ IT IS NOT THE SAME AS THERE IS NOTHING THERE, and treating them alike is
+    // how a live holder lost its lock. The old code caught every read failure into one branch
+    // and fell through to the age rule - the very rule liveness was introduced to replace,
+    // reached by accident, in the one situation where it answers wrongly.
+    //
+    // Measured in Helm under load: a claim read denied with EPERM while its holder was alive
+    // and had just been read successfully microseconds earlier by another observer. The age
+    // rule then declared a 6.8-second-old hold stale. Nothing was lost only because the
+    // removal failed under the same transient condition - luck, not protection. Reading a
+    // STABLE claim under the same CPU load succeeded 2336 times out of 2336, so this is not a
+    // property of load: it needs a lock path under real create/delete churn.
+    //
+    // So an unreadable claim means UNKNOWN, and unknown is not evidence about the holder. The
+    // waiter waits, and if the condition persists it refuses the write - "Nothing was changed;
+    // try again" is the honest end of an unanswerable question, and the lock survives.
+    //
+    // The cost, stated rather than discovered later: a claim left CORRUPT by a holder that
+    // died mid-write is unknown forever, so its directory has to be removed by hand. That is
+    // the same trade the pid rule already makes for a reused pid, and it is the right side of
+    // it - a stuck write says so, a broken lock does not.
+    return false
   }
+  // 'absent', or a claim that parsed without a pid: the age rule, and this is the only case it
+  // can answer at all. See the block comment above for what it still cannot answer.
   try {
     return Date.now() - fs.statSync(lockPath).mtimeMs > LOCK_STALE_MS
   } catch {
     return false // gone already, or unreadable; the next turn of the loop sorts it out
+  }
+}
+
+/**
+ * Read a holder's claim, keeping "there is nothing here" separate from "I could not look".
+ *
+ * ENOENT is the only code that proves absence. Everything else - EPERM, EACCES, EBUSY, EMFILE,
+ * and a JSON parse failure over a claim caught mid-write - says the file may well be there with
+ * a live pid inside it.
+ *
+ * @param {string} claimPath
+ * @returns {{state: 'read', owner: any} | {state: 'absent'} | {state: 'unreadable', code: string}}
+ */
+function readClaim(claimPath) {
+  let raw
+  try {
+    raw = fs.readFileSync(claimPath, 'utf8')
+  } catch (error) {
+    const code = /** @type {NodeJS.ErrnoException} */ (error)?.code
+    return code === 'ENOENT' ? { state: 'absent' } : { state: 'unreadable', code: code ?? 'UNKNOWN' }
+  }
+  try {
+    return { state: 'read', owner: JSON.parse(raw) }
+  } catch {
+    // Present but not parseable: a partial write by a holder that is very much alive is the
+    // ordinary cause, so this is unknown rather than absent.
+    return { state: 'unreadable', code: 'EPARSE' }
   }
 }
 
@@ -446,6 +548,38 @@ function processExists(pid) {
   } catch (error) {
     return /** @type {NodeJS.ErrnoException} */ (error)?.code === 'EPERM'
   }
+}
+
+/**
+ * Build a complete lock directory - claim included - somewhere it cannot be mistaken for the
+ * lock itself, ready to be renamed into place.
+ *
+ * Beside the lock, so the rename stays on one filesystem. A staging directory under a different
+ * root would make the publish a copy, and a copy is not atomic.
+ *
+ * The name carries the pid and a random suffix rather than the nonce alone: if a process dies
+ * between staging and publishing, what it leaves behind should say who left it.
+ *
+ * @param {string} lockPath
+ * @param {string} nonce
+ * @returns {{path: string, written: boolean}} where it is, and whether the claim landed in it
+ */
+function stageClaim(lockPath, nonce) {
+  const staged = `${lockPath}.staging-${process.pid}-${crypto.randomBytes(4).toString('hex')}`
+  fs.mkdirSync(staged, { recursive: true })
+  try {
+    fs.writeFileSync(
+      path.join(staged, OWNER_FILE),
+      JSON.stringify({ pid: process.pid, nonce, at: Date.now() }),
+      'utf8'
+    )
+  } catch {
+    // Reported rather than thrown: a directory with no claim in it still excludes, and the
+    // caller decides whether that is worth publishing. Throwing here would degrade the write to
+    // no lock at all over a claim file.
+    return { path: staged, written: false }
+  }
+  return { path: staged, written: true }
 }
 
 /**

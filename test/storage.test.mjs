@@ -195,19 +195,23 @@ test('the temp file is created inside the lock, not before it', () => {
   const target = join(dir, 'ordered.json')
   const lockPath = lockPathFor(target)
 
+  // The moment the lock is TAKEN is the rename that publishes it, not a mkdir: the directory is
+  // built under a staging name with its claim already inside, so that there is never a published
+  // lock without a claim in it. Watching mkdir here would watch the staging directory and answer
+  // a question nobody asked.
   let tempsWhenLockTaken = null
-  const realMkdir = fs.mkdirSync
+  const realRename = fs.renameSync
   try {
-    fs.mkdirSync = (dirPath, options) => {
-      const result = realMkdir.call(fs, dirPath, options)
-      if (dirPath === lockPath) {
+    fs.renameSync = (from, to) => {
+      const result = realRename.call(fs, from, to)
+      if (to === lockPath) {
         tempsWhenLockTaken = readdirSync(dir).filter((file) => file.endsWith('.tmp')).length
       }
       return result
     }
     assert.equal(writeFileAtomicSync(target, 'x', { onBeforeRename: () => null }).ok, true)
   } finally {
-    fs.mkdirSync = realMkdir
+    fs.renameSync = realRename
   }
 
   assert.equal(tempsWhenLockTaken, 0, 'the temp must not exist yet when the lock is taken')
@@ -390,23 +394,25 @@ test('a lock released between the failed mkdir and the check is contention, not 
   const dir = scratch()
   const target = join(dir, 'vanishing.json')
   const lockPath = lockPathFor(target)
-  const original = fs.mkdirSync
+  // Contention is refused by the PUBLISH now - the rename that moves a fully-claimed directory
+  // into place - so that is the call that reports EEXIST.
+  const original = fs.renameSync
   let denied = 0
   let lock
 
   try {
-    fs.mkdirSync = (dirPath, options) => {
-      // Fail exactly as a contended mkdir does, while leaving the path empty - the
+    fs.renameSync = (from, to) => {
+      // Fail exactly as a contended publish does, while leaving the path empty - the
       // state a released lock leaves behind.
-      if (dirPath === lockPath && denied < 2) {
+      if (to === lockPath && denied < 2) {
         denied += 1
         throw errno('EEXIST')
       }
-      return original.call(fs, dirPath, options)
+      return original.call(fs, from, to)
     }
     lock = acquireLock(target)
   } finally {
-    fs.mkdirSync = original
+    fs.renameSync = original
   }
 
   assert.equal(denied, 2, 'the simulated contention must have fired')
@@ -424,20 +430,20 @@ test('...and stays contention however long it lasts, not just briefly', () => {
   const dir = scratch()
   const target = join(dir, 'stubborn.json')
   const lockPath = lockPathFor(target)
-  const original = fs.mkdirSync
+  const original = fs.renameSync
   const denyUntil = Date.now() + 600 // comfortably past LOCK_TRANSIENT_GRACE_MS
   let lock
 
   try {
-    fs.mkdirSync = (dirPath, options) => {
-      if (dirPath === lockPath && Date.now() < denyUntil) {
+    fs.renameSync = (from, to) => {
+      if (to === lockPath && Date.now() < denyUntil) {
         throw errno('EEXIST')
       }
-      return original.call(fs, dirPath, options)
+      return original.call(fs, from, to)
     }
     lock = acquireLock(target)
   } finally {
-    fs.mkdirSync = original
+    fs.renameSync = original
   }
 
   assert.ok(lock.lockPath, 'sustained contention must not degrade into running unlocked')
@@ -455,7 +461,10 @@ test('every errno that means "no usable lock" degrades fast, not just ENOSPC', (
     const started = Date.now()
     try {
       fs.mkdirSync = (dirPath, options) => {
-        if (dirPath === lockPath) {
+        // startsWith, because the directory this build creates is the STAGING one beside the
+        // lock. A read-only or missing temp directory fails there, with the same codes, and
+        // that is the failure this test is about.
+        if (String(dirPath).startsWith(lockPath)) {
           throw errno(code)
         }
         return original.call(fs, dirPath, options)
@@ -480,7 +489,7 @@ test('an unguarded write takes no lock - last writer wins is the accepted deal t
   const original = fs.mkdirSync
   try {
     fs.mkdirSync = (dirPath, options) => {
-      if (dirPath === lockPath) {
+      if (String(dirPath).startsWith(lockPath)) {
         asked = true
       }
       return original.call(fs, dirPath, options)
@@ -575,6 +584,56 @@ test('a lock left behind by a killed holder is taken over, not waited on forever
   assert.ok(waited < 500, `a stale lock must be broken at once (waited ${waited}ms)`)
 })
 
+test('a claim that cannot be READ is not a claim that is absent', () => {
+  // The bug this closes, measured in Helm under load on 2026-09-08: a claim read denied with
+  // EPERM while its holder was alive - and had been read successfully microseconds earlier by
+  // another observer - sent lockIsAbandoned into the age rule, which declared a 6.8-second-old
+  // hold stale. Nothing was lost only because the removal failed under the same transient
+  // condition. Luck, not protection.
+  //
+  // The directory is backdated so the age rule WOULD fire if it were reached. That is the whole
+  // point: if this test ever passes for the wrong reason it is because the backdating stopped
+  // working, so the sibling test above - which takes over a genuinely claimless backdated
+  // directory at once - is what proves the age rule is still reachable at all.
+  const dir = scratch()
+  const target = join(dir, 'unreadable-claim.json')
+  const lockPath = lockPathFor(target)
+  mkdirSync(lockPath, { recursive: true })
+  writeFileSync(join(lockPath, 'owner.json'), JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8')
+  const longAgo = new Date(Date.now() - 60_000)
+  utimesSync(lockPath, longAgo, longAgo)
+
+  const original = fs.readFileSync
+  let refused = null
+  let lock = null
+  try {
+    fs.readFileSync = (file, options) => {
+      if (String(file).endsWith('owner.json')) {
+        throw errno('EPERM')
+      }
+      return original.call(fs, file, options)
+    }
+    try {
+      lock = acquireLock(target)
+    } catch (error) {
+      refused = error
+    }
+  } finally {
+    fs.readFileSync = original
+  }
+  if (lock) {
+    releaseLock(lock)
+  }
+
+  assert.equal(lock, null, 'a lock whose claim could not be read must not be taken over')
+  assert.match(
+    String(refused?.message ?? ''),
+    /could not get the write lock/,
+    'the waiter must wait it out and refuse the write, which is the honest end of an unanswerable question'
+  )
+  rmSync(lockPath, { recursive: true, force: true })
+})
+
 test('no usable lock degrades to the change guard instead of refusing the write', () => {
   // No temp directory, read-only, out of space: a lock is a narrowing of an
   // already-narrow window, so losing it must not cost the user their write.
@@ -584,7 +643,7 @@ test('no usable lock degrades to the change guard instead of refusing the write'
   let lock
   try {
     fs.mkdirSync = (dirPath, options) => {
-      if (dirPath === lockPathFor(target)) {
+      if (String(dirPath).startsWith(lockPathFor(target))) {
         throw errno('ENOSPC')
       }
       return original.call(fs, dirPath, options)
