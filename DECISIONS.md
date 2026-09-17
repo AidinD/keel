@@ -2,6 +2,46 @@
 
 Newest first. Each entry records the decision, what else was considered, and why.
 
+## 2026-09-17 - The push gate was asking the commit being pushed whether the commit being pushed was already public
+
+The pervasiveness measure - the rule that stops the gate refusing the ninety-fourth occurrence of a word the repository already publishes - counted occurrences in `HEAD`.
+At pre-push time HEAD **is** the commit being pushed, so the content of the push counted as evidence that the push was not what put the term there.
+A term introduced by the push itself, across enough files in one commit to clear both thresholds, was classified as the codebase's own vocabulary and waved through.
+That is the one case the check exists for, and it is the case it passed.
+
+**It was not hypothetical.**
+A session introduced a fixture name across three files in a single commit, the name matched a term derived from the live private data, and the hook allowed the push into a public repository.
+The follow-up commit renamed the fixture going forward and could not take the name out of the pushed history.
+
+**The decision: the baseline is what the REMOTE publishes, and only a remote-tracking ref counts.**
+A baseline is worth something only if the push under inspection cannot have written it.
+`refs/remotes/...` is what this clone last saw on the remote, so it can only contain what has already left.
+That rules out two tempting answers.
+HEAD, for the reason above.
+And `@{upstream}` taken at face value - an upstream may be a *local* branch (`branch.x.remote = .`, which `git branch --set-upstream-to=main feature` sets without ceremony), and a local branch can be sitting on commits that have never left the machine.
+So the symbolic name is resolved with `rev-parse --symbolic-full-name` and required to start with `refs/remotes/` rather than trusted.
+A stale remote-tracking ref is safe in the one direction that matters: it under-counts, which blocks more, never less.
+
+**The ladder, most specific first:** a baseline the caller passes in; `@{push}`, which is where a branch actually pushes under a triangular setup; `@{upstream}`; then `origin/HEAD`.
+The last rung is for a branch that has no upstream yet, and it is not a relaxation - the remote's default branch is genuinely published, and refusing a first push over a word that is all over `main` is the false positive that gets a gate disabled.
+
+**No baseline means the gate keeps every tooth.**
+A first push to a new remote has no baseline at all, and that is the most dangerous moment rather than a licence to relax: everything on the branch is new.
+So `alreadyInRepo` with no ref reports nothing pervasive without running git, and a caller that forgets to resolve a baseline gets a gate that guards everything rather than one that guards nothing.
+Same direction as the `catch` that was already there.
+The refusal now says so in words, because otherwise a first push looks like a broken guard: the discount that normally waves ordinary vocabulary through is gone, and nobody would know why.
+
+**What was NOT done, deliberately.**
+The pervasiveness idea itself stays.
+Four pushes were refused over words already in the repository hundreds of times, and removing the measure to close the false pass would have traded one broken gate for another.
+The hook was also left alone: a pre-push hook is handed the remote ref and its sha on stdin, and `checkOutgoing` now takes a `baseline` option so it can pass them, but the hook file is pinned byte-for-byte across nine repositories and changing it is a rollout rather than an edit.
+The derived ladder covers what stdin would have given anyway, and covers the branch-creation case better: stdin reports the all-zero sha when the remote ref does not exist yet, which is not a baseline, while `origin/HEAD` is.
+
+**The test is the deliverable, and it builds a real remote.**
+The bug was a wrong *tree*, so anything that faked the git plumbing would have agreed with the broken version as readily as with the fixed one.
+The reproduction pushes a seed to a bare repository, then introduces a term across four files in one unpushed commit, and asserts the push is refused.
+The unit test for pervasiveness had to be rewritten for the same reason: the version that counted against HEAD passed just as happily on content that had never left the machine, which is exactly what it was supposed to be able to tell apart.
+
 ## 2026-09-03 - A precondition hook that is not locked is decoration, and a lock that is not owned is worse
 
 `writeFileAtomicSync` grew an `onBeforeRename` hook so a store could re-check a precondition immediately before the swap - the lost-update guard three consumers needed.

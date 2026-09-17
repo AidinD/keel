@@ -89,6 +89,55 @@ export declare function parseMessages(raw: string): {
 export declare const PERVASIVE_MIN_HITS = 10;
 export declare const PERVASIVE_MIN_FILES = 3;
 /**
+ * What the REMOTE already publishes - the only honest baseline for "is this already public".
+ *
+ * ## The false pass this replaces (2026-09-17)
+ *
+ * The pervasiveness measure used to count against `HEAD`, and at pre-push time HEAD IS THE
+ * COMMIT BEING PUSHED. So the content of the push counted as evidence that the push was not
+ * what put the term there. A name introduced across enough files in one commit cleared both
+ * thresholds on its own, was classified as the codebase's own vocabulary, and went through -
+ * which is precisely the case this whole check exists for.
+ *
+ * It was not hypothetical. A session introduced a fixture name across three files in a single
+ * commit, the name matched a derived private term, and the push into a public repository was
+ * allowed. Renaming afterwards fixes the working tree and not the history.
+ *
+ * ## Why a REMOTE-TRACKING ref and nothing else
+ *
+ * A baseline is only worth anything if the push under inspection cannot have written it.
+ * `refs/remotes/...` is what this clone last saw on the remote, so it can only contain what
+ * has already left. That rules out two tempting answers: HEAD, for the reason above, and
+ * `@{upstream}` taken at face value - an upstream may be a LOCAL branch (`branch.x.remote = .`),
+ * and a local branch can be sitting on unpushed commits. So the symbolic name is resolved and
+ * checked rather than trusted.
+ *
+ * The ladder, most specific first:
+ *  1. A baseline the caller passes in. A pre-push hook is handed the remote ref and its current
+ *     sha on stdin, and what the remote says it has beats anything re-derived here.
+ *  2. `@{push}`, which is where this branch actually pushes to under a triangular setup.
+ *  3. `@{upstream}`, the ordinary case.
+ *  4. `origin/HEAD`, for a branch that has no upstream YET. The remote's default branch is
+ *     genuinely published, so a word that is all over it is still the codebase's vocabulary,
+ *     and refusing a first push over one would be the false positive that gets a gate disabled.
+ *
+ * ## And when there is none, it blocks
+ *
+ * A first push to a new remote has no baseline at all, and that is the most dangerous moment
+ * rather than a licence to relax: everything on the branch is new. So no baseline means no term
+ * is ever pervasive, which means the gate keeps every one of its teeth. Same direction as the
+ * `catch` in alreadyInRepo, and for the same reason.
+ *
+ * @param {string} cwd
+ * @param {string} [baseline] A ref or sha the caller knows the remote has, e.g. from pre-push
+ *   stdin. The all-zero sha - git's way of saying the remote ref does not exist - is ignored.
+ * @returns {{ ref: string | null, why: string }}
+ */
+export declare function publishedBaseline(cwd: string, baseline?: string): {
+    ref: string | null;
+    why: string;
+};
+/**
  * Is this term already all over the published repository?
  *
  * The question this answers is not "is it private" but "can this gate still do anything about
@@ -112,11 +161,21 @@ export declare const PERVASIVE_MIN_FILES = 3;
  *
  * Only ever called for a term that has already HIT, so a clean push pays nothing for it.
  *
+ * WHICH TREE IS COUNTED IS THE WHOLE QUESTION. It used to be `HEAD`, and at pre-push time HEAD
+ * is the commit being pushed - so a term the push itself introduced across enough files was
+ * read back as already published and waved through. See publishedBaseline for the case that
+ * caught, and resolve the ref with it: this function counts what it is given and nothing else.
+ *
+ * No baseline means nothing is pervasive, which means nothing is waved through. A caller that
+ * forgets to resolve one gets a gate with all its teeth rather than a gate with none.
+ *
  * @param {string} cwd
  * @param {string} term
+ * @param {string | null} [baseline] A ref or sha the remote already publishes, from
+ *   publishedBaseline. Omitted or empty, no term is pervasive.
  * @returns {{ pervasive: boolean, count: number, files: number }}
  */
-export declare function alreadyInRepo(cwd: string, term: string): {
+export declare function alreadyInRepo(cwd: string, term: string, baseline?: string | null): {
     pervasive: boolean;
     count: number;
     files: number;
@@ -127,18 +186,23 @@ export declare function alreadyInRepo(cwd: string, term: string): {
  * @param {object} [opts]
  * @param {string} [opts.cwd]
  * @param {string[]} [opts.extra]
+ * @param {string} [opts.baseline] What the remote already publishes, if the caller knows. A
+ *   pre-push hook is handed the remote ref and its sha on stdin; passing that in beats having
+ *   publishedBaseline re-derive it. Left out, it is derived - see publishedBaseline.
  * `hits` is only what can still be guarded. A term the repository already publishes in force
  * moves to `published` (with a count in `pervasive`) and does NOT block - see alreadyInRepo
  * for why refusing the ninety-fourth occurrence of an already-public word protects nothing.
  *
  * @returns {{ checked: boolean, why: string, sources: string[], terms: number,
  *   hits: { file: string, term: string, text: string, kind: "file" | "message" }[],
+ *   baseline?: { ref: string | null, why: string },
  *   published?: { file: string, term: string, text: string, kind: "file" | "message" }[],
  *   pervasive?: { term: string, count: number, files: number }[] }}
  */
-export declare function checkOutgoing({ cwd, extra }?: {
+export declare function checkOutgoing({ cwd, extra, baseline }?: {
     cwd?: string;
     extra?: string[];
+    baseline?: string;
 }): {
     checked: boolean;
     why: string;
@@ -150,6 +214,10 @@ export declare function checkOutgoing({ cwd, extra }?: {
         text: string;
         kind: "file" | "message";
     }[];
+    baseline?: {
+        ref: string | null;
+        why: string;
+    };
     published?: {
         file: string;
         term: string;
@@ -188,16 +256,19 @@ export declare function checkOutgoing({ cwd, extra }?: {
  * @param {string} [args.cwd] The repository it would be committed into.
  * @param {string} [args.label] What to call it in the report, e.g. a filename.
  * @param {string[]} [args.extra] Extra terms, as privateTerms takes them.
+ * @param {string} [args.baseline] What the remote already publishes, as checkOutgoing takes it.
  * @returns {{ checked: boolean, why: string, sources: string[], terms: number,
  *   hits: { file: string, term: string, text: string, kind: "file" | "message" }[],
+ *   baseline?: { ref: string | null, why: string },
  *   published: { file: string, term: string, text: string, kind: "file" | "message" }[],
  *   pervasive: { term: string, count: number, files: number }[] }}
  */
-export declare function checkText({ text, cwd, label, extra }: {
+export declare function checkText({ text, cwd, label, extra, baseline }: {
     text: string;
     cwd?: string;
     label?: string;
     extra?: string[];
+    baseline?: string;
 }): {
     checked: boolean;
     why: string;
@@ -209,6 +280,10 @@ export declare function checkText({ text, cwd, label, extra }: {
         text: string;
         kind: "file" | "message";
     }[];
+    baseline?: {
+        ref: string | null;
+        why: string;
+    };
     published: {
         file: string;
         term: string;

@@ -13,12 +13,14 @@ import {
   PERVASIVE_MIN_HITS,
   addedLines,
   alreadyInRepo,
+  checkOutgoing,
   checkText,
   findTerms,
   outgoingMessages,
   parseMessages,
   partitionHits,
   privateTerms,
+  publishedBaseline,
   report
 } from '../src/privacy/index.mjs'
 
@@ -681,38 +683,47 @@ test('a name at the end of a sentence is found, which it was not until 2026-09-0
  */
 
 test('a word the repository already uses everywhere is not something this gate can guard', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'keel-pervasive-'))
+  /*
+   * Measured against what the remote publishes, which is why this builds a remote and pushes
+   * to it. The version of this test that counted against HEAD passed just as happily on
+   * content that had never left the machine, and that was the false pass.
+   */
+  const { dir, work, git } = repoWithRemote('keel-pervasive-')
   try {
-    const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true })
-    git('init', '-q')
-    git('config', 'user.email', 'test@keel.local')
-    git('config', 'user.name', 'keel test')
-
     // The codebase's own vocabulary: spread across files, the way a subject word is.
     for (const n of [1, 2, 3, 4]) {
-      writeFileSync(join(dir, `module${n}.js`), Array.from({ length: 5 }, (_, i) => `// ownership rule ${i}`).join('\n'))
+      writeFileSync(join(work, `module${n}.js`), Array.from({ length: 5 }, (_, i) => `// ownership rule ${i}`).join('\n'))
     }
     // A real name, mentioned once. This is the control: without it, a lookup that called
     // everything pervasive would pass every assertion above it.
-    writeFileSync(join(dir, 'fixture.js'), 'const who = "Testperson"\n')
+    writeFileSync(join(work, 'fixture.js'), 'const who = "Testperson"\n')
     // A name repeated inside ONE file. Occurrences alone would call this vocabulary; it is
     // a leak, and the file count is what tells the two apart.
-    writeFileSync(join(dir, 'leak.js'), Array.from({ length: 20 }, () => 'Realperson').join('\n'))
+    writeFileSync(join(work, 'leak.js'), Array.from({ length: 20 }, () => 'Realperson').join('\n'))
     git('add', '-A')
     git('commit', '-qm', 'seed')
+    git('push', '-q', '-u', 'origin', 'main')
 
-    const vocabulary = alreadyInRepo(dir, 'ownership')
+    const remote = publishedBaseline(work)
+    assert.ok(remote.ref, `the remote branch is the baseline (${remote.why})`)
+
+    const vocabulary = alreadyInRepo(work, 'ownership', remote.ref)
     assert.equal(vocabulary.pervasive, true, 'a word across four files and twenty lines is the codebase talking about itself')
     assert.ok(vocabulary.count >= PERVASIVE_MIN_HITS, `counted ${vocabulary.count} occurrences`)
     assert.ok(vocabulary.files >= PERVASIVE_MIN_FILES, `across ${vocabulary.files} files`)
 
-    assert.equal(alreadyInRepo(dir, 'Testperson').pervasive, false, 'a name mentioned once is still guardable')
+    assert.equal(alreadyInRepo(work, 'Testperson', remote.ref).pervasive, false, 'a name mentioned once is still guardable')
     assert.equal(
-      alreadyInRepo(dir, 'Realperson').pervasive,
+      alreadyInRepo(work, 'Realperson', remote.ref).pervasive,
       false,
       'twenty occurrences in ONE file is a leak, not vocabulary - both thresholds have to be met'
     )
-    assert.equal(alreadyInRepo(dir, 'Neverwritten').pervasive, false, 'a word that is not there at all is not pervasive')
+    assert.equal(alreadyInRepo(work, 'Neverwritten', remote.ref).pervasive, false, 'a word that is not there at all is not pervasive')
+
+    // The teeth stay in when there is no baseline to discount against. A caller that resolves
+    // nothing gets a gate that guards everything, never one that guards nothing.
+    assert.equal(alreadyInRepo(work, 'ownership', null).pervasive, false, 'no baseline, no discount')
+    assert.equal(alreadyInRepo(work, 'ownership').pervasive, false, 'and the same when the argument is simply left out')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -762,4 +773,225 @@ test('the hook reports a pervasive term without refusing the push', () => {
   const between = hook.slice(reportAt, cleanExit)
   assert.equal(/process\.exit\(1\)/.test(between), false, 'reporting a pervasive term never refuses the push')
   assert.ok(/history/.test(between), 'and the message says what to do if it IS private - the history, not this push')
+})
+
+/*
+ * The hole in the pervasiveness measure, and the case it let through.
+ *
+ * Pervasiveness was measured against HEAD. At pre-push time HEAD IS THE COMMIT BEING PUSHED,
+ * so the content of the push counted as already being in the repository. A term introduced by
+ * the very push under inspection, in enough files to clear both thresholds, was classified as
+ * the codebase's own vocabulary and waved through - which is the one case the whole check
+ * exists for.
+ *
+ * It happened. A session introduced a fixture name across three files in a single commit, the
+ * name matched a derived private term, and the hook allowed the push into a public repository.
+ * The follow-up commit could rename going forward but could not take it out of the history.
+ *
+ * The baseline has to be WHAT THE REMOTE ALREADY PUBLISHES. The tests below pin the three
+ * halves of that: the false pass is gone, the behaviour that was deliberate survives, and a
+ * branch with no published baseline fails towards blocking rather than towards passing.
+ */
+
+/**
+ * A working repository with a bare remote beside it, and no private data in reach.
+ *
+ * A real remote rather than a stub, because the bug was a wrong TREE: anything that fakes the
+ * git plumbing would have agreed with the broken version just as readily as with the fixed one.
+ *
+ * @param {string} prefix
+ */
+function repoWithRemote(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const remote = join(dir, 'remote.git')
+  const work = join(dir, 'work')
+  execFileSync('git', ['init', '-q', '--bare', remote], { windowsHide: true })
+  execFileSync('git', ['init', '-q', '-b', 'main', work], { windowsHide: true })
+  const git = (...args) => execFileSync('git', ['-C', work, ...args], { encoding: 'utf8', windowsHide: true })
+  git('config', 'user.email', 'test@keel.local')
+  git('config', 'user.name', 'keel test')
+  git('remote', 'add', 'origin', remote)
+  return { dir, remote, work, git }
+}
+
+/**
+ * The shape that clears both pervasiveness thresholds: spread across files, repeated in each.
+ *
+ * @param {string} root
+ * @param {string} term
+ * @param {number} files
+ */
+function spread(root, term, files = 4) {
+  for (let n = 1; n <= files; n += 1) {
+    writeFileSync(
+      join(root, `fixture${n}.js`),
+      Array.from({ length: 5 }, (_, i) => `const owner${i} = "${term}"`).join('\n')
+    )
+  }
+}
+
+/** The private data sources, pointed at nothing, so only the passed-in term is checked. */
+function onlyExtraTerms(dir) {
+  process.env.TEND_DATA_DIR = join(dir, 'no-tend')
+  process.env.NIB_DATA_DIR = join(dir, 'no-nib')
+  process.env.HELM_META_HOME = join(dir, 'no-meta')
+}
+
+function forgetPrivateData() {
+  delete process.env.TEND_DATA_DIR
+  delete process.env.NIB_DATA_DIR
+  delete process.env.HELM_META_HOME
+}
+
+test('a term the PUSH itself makes pervasive is not "already public"', () => {
+  const { dir, work, git } = repoWithRemote('keel-baseline-push-')
+  try {
+    // What the remote publishes, and it does not contain the term.
+    writeFileSync(join(work, 'readme.md'), 'a repository about nothing in particular\n')
+    git('add', '-A')
+    git('commit', '-qm', 'seed')
+    git('push', '-q', '-u', 'origin', 'main')
+
+    // One commit, four files, twenty occurrences: past both thresholds in a single push.
+    spread(work, 'Quenmark')
+    git('add', '-A')
+    git('commit', '-qm', 'add the fixtures')
+
+    onlyExtraTerms(dir)
+    const result = checkOutgoing({ cwd: work, extra: ['Quenmark'] })
+
+    assert.equal(result.checked, true, 'a repository whose visibility cannot be read is treated as public')
+    assert.deepEqual(
+      result.pervasive ?? [],
+      [],
+      'the push under inspection is not evidence that the term was already published'
+    )
+    assert.ok(
+      result.hits.some((hit) => hit.term === 'Quenmark'),
+      `the term the push introduces still blocks it (${JSON.stringify(result)})`
+    )
+  } finally {
+    forgetPrivateData()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a term the REMOTE already publishes everywhere is still waved through', () => {
+  /*
+   * The half that must survive the fix. Four pushes were refused over a word that was already
+   * in the repository hundreds of times, and refusing the ninety-fourth occurrence of an
+   * already-public word protects nothing. Fixing the false pass by deleting the pervasiveness
+   * idea would have traded one broken gate for another.
+   */
+  const { dir, work, git } = repoWithRemote('keel-baseline-remote-')
+  try {
+    spread(work, 'Quenmark')
+    git('add', '-A')
+    git('commit', '-qm', 'seed')
+    git('push', '-q', '-u', 'origin', 'main')
+
+    // One more mention, in a push that is not what put the word there.
+    writeFileSync(join(work, 'another.js'), 'const owner = "Quenmark"\n')
+    git('add', '-A')
+    git('commit', '-qm', 'one more use of the same word')
+
+    onlyExtraTerms(dir)
+    const result = checkOutgoing({ cwd: work, extra: ['Quenmark'] })
+
+    assert.equal(result.checked, true)
+    assert.deepEqual(result.hits, [], 'a word the remote already publishes in force does not refuse the push')
+    assert.equal(result.published?.length, 1, 'but it is still reported rather than dropped in silence')
+    assert.equal(result.pervasive?.[0]?.term, 'Quenmark', 'with the count, so the reader can judge')
+    assert.ok((result.pervasive?.[0]?.count ?? 0) >= PERVASIVE_MIN_HITS)
+    assert.ok((result.pervasive?.[0]?.files ?? 0) >= PERVASIVE_MIN_FILES)
+  } finally {
+    forgetPrivateData()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a branch with no published baseline blocks rather than passes', () => {
+  /*
+   * A first push has no baseline at all, and that is the most dangerous moment rather than a
+   * reason to relax: everything on the branch is new. The old measure got this exactly
+   * backwards - with no remote it read HEAD, found the term everywhere in the very commits
+   * about to leave, and called it vocabulary.
+   */
+  const dir = mkdtempSync(join(tmpdir(), 'keel-baseline-none-'))
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', dir], { windowsHide: true })
+    const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true })
+    git('config', 'user.email', 'test@keel.local')
+    git('config', 'user.name', 'keel test')
+    spread(dir, 'Quenmark')
+    git('add', '-A')
+    git('commit', '-qm', 'everything on this branch is new')
+
+    // Staged rather than committed only so the outgoing range has something to read: with no
+    // upstream and no origin/HEAD, the diff falls back to the working tree. What is being
+    // pinned is the verdict, not that fallback.
+    writeFileSync(join(dir, 'fixture5.js'), 'const owner = "Quenmark"\n')
+    git('add', '-A')
+
+    onlyExtraTerms(dir)
+    const push = checkOutgoing({ cwd: dir, extra: ['Quenmark'] })
+    assert.equal(push.checked, true)
+    assert.deepEqual(push.pervasive ?? [], [], 'nothing is published yet, so nothing counts as already published')
+    assert.ok(push.hits.some((hit) => hit.term === 'Quenmark'), `the push is refused (${JSON.stringify(push)})`)
+
+    // Same question asked of text that has not been written yet, same answer.
+    const text = checkText({ text: 'const owner = "Quenmark"', cwd: dir, extra: ['Quenmark'] })
+    assert.equal(text.hits.length, 1, 'and a caller asking before the commit gets the same verdict')
+
+    assert.equal(publishedBaseline(dir).ref, null, 'and there is no baseline to be had')
+    // Said out loud, because otherwise a first push looks like a broken guard: the discount
+    // that normally waves ordinary vocabulary through is gone, and nobody would know why.
+    assert.match(report(push), /no baseline/, `the refusal explains itself (${report(push)})`)
+  } finally {
+    forgetPrivateData()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('only a ref the remote could have written counts as a baseline', () => {
+  /*
+   * The trap inside the obvious fix. "Use @{upstream}" is right until an upstream is a LOCAL
+   * branch - `git branch --set-upstream-to=main feature` is an ordinary thing to type, and
+   * `branch.feature.remote` is then `.` rather than a remote. A local branch can be sitting on
+   * commits that have never left the machine, so trusting the symbolic name would rebuild the
+   * same false pass one rung further up.
+   */
+  const { dir, work, git } = repoWithRemote('keel-baseline-ladder-')
+  try {
+    writeFileSync(join(work, 'readme.md'), 'the seed\n')
+    git('add', '-A')
+    git('commit', '-qm', 'seed')
+    git('push', '-q', '-u', 'origin', 'main')
+    // A clone gets origin/HEAD for free; a repository built with `git remote add` does not.
+    git('remote', 'set-head', 'origin', 'main')
+    const remoteTip = git('rev-parse', 'origin/main').trim()
+
+    // Unpushed, and therefore not published however a branch points at it.
+    writeFileSync(join(work, 'secret.js'), 'const who = "Quenmark"\n')
+    git('add', '-A')
+    git('commit', '-qm', 'not pushed')
+    const localTip = git('rev-parse', 'HEAD').trim()
+
+    git('checkout', '-q', '-b', 'feature')
+    git('branch', '--set-upstream-to=main', 'feature')
+    const resolved = publishedBaseline(work)
+    assert.notEqual(resolved.ref, localTip, 'a local branch as an upstream is not a published baseline')
+    assert.equal(resolved.ref, remoteTip, `it falls through to the remote's default branch (${resolved.why})`)
+
+    // What a pre-push hook is handed on stdin: the remote ref and the sha the remote has.
+    assert.equal(publishedBaseline(work, remoteTip).ref, remoteTip, 'a baseline the caller supplies is used as given')
+    // And what it is handed when it is CREATING that ref, which means nothing is there.
+    assert.equal(
+      publishedBaseline(work, '0000000000000000000000000000000000000000').ref,
+      remoteTip,
+      'the all-zero sha means the remote ref does not exist, so it is ignored rather than trusted'
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
