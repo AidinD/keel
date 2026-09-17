@@ -9,6 +9,12 @@
  * It only looks at what is about to leave. Scanning the whole tree on every push
  * would turn a hook into a chore and, worse, would fail on history it cannot
  * change, teaching everybody to pass `--no-verify`.
+ *
+ * "What is about to leave" is measured against what the remote has already shown this clone,
+ * and it therefore means the WHOLE REPOSITORY on a first push, when the remote has shown it
+ * nothing. That is not an exception to the paragraph above: on a first push there is no
+ * history it cannot change, and one slow push in a repository's life is the price of the
+ * guard being able to see anything at all at the moment everything is new.
  */
 
 import { execFileSync } from "node:child_process";
@@ -44,31 +50,144 @@ export function isPublic(cwd) {
 }
 
 /**
- * The diff about to be pushed, as text.
+ * Every git read here can return a whole repository, so none of them may use node's default.
  *
- * `@{push}..HEAD` is what is actually ahead of the tracked remote branch. When
- * there is no upstream yet - a brand new branch - everything on it is new, so
- * the comparison falls back to the default branch.
+ * `execFileSync` buffers into a megabyte unless told otherwise and throws ENOBUFS past it.
+ * Neither read used to say anything, so a push whose diff was over a megabyte threw, the
+ * ladder caught it exactly as it caught "this range does not exist", and fell through to a
+ * comparison that returned nothing. A large push was unchecked on a perfectly ordinary
+ * branch. Past this ceiling the read is allowed to THROW rather than come back empty: the
+ * hook reports a broken check loudly and lets the push through, which is a visible
+ * degradation, and silence is what this whole file is being fixed for.
+ */
+const MAX_GIT_OUTPUT = 256 * 1024 * 1024;
+
+/**
+ * The object id of a tree with nothing in it.
+ *
+ * Asked of git rather than hardcoded, because the well-known
+ * `4b825dc642cb6eb9a060e54bf8d69288fbee4904` is the SHA-1 value and a repository created with
+ * `--object-format=sha256` has a different one. The constant is the fallback for a git too old
+ * to be asked.
  *
  * @param {string} cwd
  * @returns {string}
  */
-export function outgoingDiff(cwd) {
-  /** @param {string[]} args */
-  const git = (args) =>
-    execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-
-  for (const range of ["@{push}..HEAD", "origin/HEAD..HEAD", "HEAD~20..HEAD"]) {
-    try {
-      return git(["diff", "--unified=0", range]);
-    } catch {
-      // No upstream, no origin/HEAD, or fewer than twenty commits. Try the next.
-    }
-  }
+function emptyTree(cwd) {
   try {
-    return git(["diff", "--unified=0", "HEAD"]);
+    return execFileSync("git", ["-C", cwd, "hash-object", "-t", "tree", "--stdin"], {
+      encoding: "utf8",
+      input: "",
+      windowsHide: true
+    }).trim();
   } catch {
+    return "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+  }
+}
+
+/**
+ * The left side of "what is leaving", resolved once so the diff and the messages agree.
+ *
+ * @param {string} cwd
+ * @param {string | null | undefined} baseline A resolved ref from publishedBaseline, `null`
+ *   for "the remote publishes nothing", or `undefined` to have it resolved here.
+ * @returns {string | null}
+ */
+function leftSide(cwd, baseline) {
+  if (baseline === undefined) {
+    return publishedBaseline(cwd).ref;
+  }
+  const given = typeof baseline === "string" ? baseline.trim() : "";
+  return given === "" ? null : given;
+}
+
+/**
+ * The diff about to be pushed, as text.
+ *
+ * ## The silent empty diff this replaces (2026-09-17)
+ *
+ * There used to be a ladder of guessed ranges here - `@{push}..HEAD`, then `origin/HEAD..HEAD`,
+ * then `HEAD~20..HEAD`, then a bare `git diff HEAD` - each rung tried in turn and each failure
+ * swallowed. The last rung is the one that mattered: `git diff HEAD` compares the WORKING TREE
+ * against HEAD, and that is EMPTY when everything is committed. So a repository with no
+ * upstream, no `origin/HEAD` and fewer than twenty-one commits handed back an empty diff, and
+ * the gate reported a clean push having read nothing at all.
+ *
+ * That is not an exotic shape. It is a repository on its FIRST PUSH TO A NEW REMOTE, which is
+ * exactly where the house rule puts this guard - into every repository at creation - and
+ * exactly the moment when every line in it is new and none of it has been reviewed. The gate
+ * was least able to see at the only moment it had everything to look at, and it printed
+ * nothing while failing.
+ *
+ * ## What the left side is now
+ *
+ * Whatever publishedBaseline resolved, and nothing guessed. When it resolved a ref, that ref
+ * is a thing the remote has already shown this clone, so everything between it and HEAD is
+ * what is leaving. When it resolved NOTHING, the honest left side is the EMPTY TREE: if the
+ * remote publishes nothing then the whole repository is outgoing, so the whole repository is
+ * what gets read. Slower on a first push, and the first push is the one worth being slow for.
+ *
+ * ## `HEAD~20..HEAD` is gone rather than kept
+ *
+ * Twenty was a guess at "recent" standing in for a baseline nobody had resolved, and it has
+ * nothing left to do: either the remote has a ref, and that beats any guess, or it has none,
+ * and the empty tree is the answer rather than an arbitrary depth. Keeping it would leave a
+ * rung that silently drops the twenty-first commit and everything behind it, which is the same
+ * class of failure as the one above. More than twenty outgoing commits is an ordinary
+ * afternoon's work.
+ *
+ * ## And the working tree is gone too
+ *
+ * Nothing uncommitted can be pushed, so a comparison against the working tree never answered
+ * this function's question. checkText is what asks about content that is not committed yet.
+ *
+ * @param {string} cwd
+ * @param {string | null} [baseline] A ref the remote already publishes, from
+ *   publishedBaseline. Left out it is resolved here; `null` means the remote has nothing, and
+ *   the whole repository is read.
+ * @returns {string}
+ */
+export function outgoingDiff(cwd, baseline) {
+  const left = leftSide(cwd, baseline) ?? emptyTree(cwd);
+  try {
+    return execFileSync("git", ["-C", cwd, "diff", "--unified=0", left, "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: MAX_GIT_OUTPUT,
+      windowsHide: true
+    });
+  } catch (error) {
+    // The one benign failure: a repository with no commits yet, where `HEAD` does not resolve.
+    // Nothing can be pushed out of it, so nothing is outgoing. Anything else - a missing
+    // object, a diff past the ceiling - is a broken check rather than an empty one, and it is
+    // raised so the caller can SAY the check did not run. Returning "" here is how the
+    // previous version reported a clean push it had never performed.
+    if (hasCommits(cwd)) {
+      throw error;
+    }
     return "";
+  }
+}
+
+/**
+ * Does this repository have a commit at all?
+ *
+ * Asked only to tell an unborn HEAD - nothing to push, nothing to check - apart from a git
+ * read that genuinely failed.
+ *
+ * @param {string} cwd
+ * @returns {boolean}
+ */
+function hasCommits(cwd) {
+  try {
+    execFileSync("git", ["-C", cwd, "rev-parse", "--verify", "--quiet", "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true
+    });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -96,6 +215,29 @@ export function addedLines(diff) {
 }
 
 /**
+ * The added lines of one diff, gathered under the file they belong to.
+ *
+ * Exists so the scan can run once per file instead of once per line - see the note at the
+ * call site for the measurement that made that necessary rather than merely tidy.
+ *
+ * @param {{ file: string, text: string }[]} added
+ * @returns {Map<string, string[]>}
+ */
+export function groupByFile(added) {
+  /** @type {Map<string, string[]>} */
+  const byFile = new Map();
+  for (const line of added) {
+    const lines = byFile.get(line.file);
+    if (lines === undefined) {
+      byFile.set(line.file, [line.text]);
+    } else {
+      lines.push(line.text);
+    }
+  }
+  return byFile;
+}
+
+/**
  * The messages of the commits about to be pushed.
  *
  * A separate read from the diff, because `git diff` does not contain them and never will -
@@ -109,29 +251,37 @@ export function addedLines(diff) {
  * first name in sixteen files AND in two commit messages, and this check could only ever have
  * seen the first kind.
  *
- * Same ranges as the diff, and the same reason for each fallback.
+ * Same baseline as the diff, and the same reason for it - see outgoingDiff. It carried the
+ * mirror of that function's silent fallback: `git log -1` reads the NEWEST message and nothing
+ * else, so with no upstream and no `origin/HEAD` a name in the message of any earlier commit
+ * was invisible. With no baseline, every commit's message is outgoing, because every commit is.
  *
  * @param {string} cwd
+ * @param {string | null} [baseline] A ref the remote already publishes, from
+ *   publishedBaseline. Left out it is resolved here; `null` means the remote has nothing, so
+ *   the whole history is read.
  * @returns {{ sha: string, text: string }[]}
  */
-export function outgoingMessages(cwd) {
-  /** @param {string[]} args */
-  const git = (args) =>
-    execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-
+export function outgoingMessages(cwd, baseline) {
   // A unit separator between the sha and the body, and a record separator between commits:
   // a message contains newlines and blank lines, so splitting on those loses half of it.
   const format = "--format=%H%x1f%B%x1e";
-  for (const range of ["@{push}..HEAD", "origin/HEAD..HEAD", "HEAD~20..HEAD"]) {
-    try {
-      return parseMessages(git(["log", format, range]));
-    } catch {
-      // No upstream, no origin/HEAD, or fewer than twenty commits. Try the next.
-    }
-  }
+  const left = leftSide(cwd, baseline);
+  const range = left === null ? "HEAD" : `${left}..HEAD`;
   try {
-    return parseMessages(git(["log", format, "-1"]));
-  } catch {
+    const raw = execFileSync("git", ["-C", cwd, "log", format, range], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: MAX_GIT_OUTPUT,
+      windowsHide: true
+    });
+    return parseMessages(raw);
+  } catch (error) {
+    // As in outgoingDiff: an unborn HEAD has no messages to read, and anything else is a
+    // broken check that must say so rather than pass for an empty one.
+    if (hasCommits(cwd)) {
+      throw error;
+    }
     return [];
   }
 }
@@ -204,7 +354,14 @@ const ZERO_SHA = /^0+$/;
  *     sha on stdin, and what the remote says it has beats anything re-derived here.
  *  2. `@{push}`, which is where this branch actually pushes to under a triangular setup.
  *  3. `@{upstream}`, the ordinary case.
- *  4. `origin/HEAD`, for a branch that has no upstream YET. The remote's default branch is
+ *  4. `refs/remotes/origin/<this branch>`, for a branch that has been pushed but never
+ *     tracked. `git push origin main` without `-u` sets no upstream and is an ordinary thing
+ *     to type, yet it updates the remote-tracking ref all the same - so the remote HAS shown
+ *     this clone that content, and it is this branch's content rather than some other
+ *     branch's. Added when the diff started falling back to the whole repository: without it
+ *     such a branch would pay a whole-tree scan on every push for ever, and a gate that is
+ *     slow every time is a gate that gets `--no-verify`.
+ *  5. `origin/HEAD`, for a branch that has no upstream YET. The remote's default branch is
  *     genuinely published, so a word that is all over it is still the codebase's vocabulary,
  *     and refusing a first push over one would be the false positive that gets a gate disabled.
  *
@@ -266,9 +423,28 @@ export function publishedBaseline(cwd, baseline = "") {
     }
   }
 
+  // This branch's own remote-tracking ref, which a push without `-u` leaves behind. Still
+  // `refs/remotes/`, so it carries the same guarantee as every rung above: only the remote
+  // writes it, and only from what it already has.
+  let branch = "";
+  try {
+    branch = git(["rev-parse", "--abbrev-ref", "HEAD"]);
+  } catch {
+    // Unborn HEAD, or a detached one reported as "HEAD". Both fall to the next rung.
+  }
+  if (branch !== "" && branch !== "HEAD") {
+    const tracked = commit(`refs/remotes/origin/${branch}`);
+    if (tracked !== null) {
+      return {
+        ref: tracked,
+        why: `refs/remotes/origin/${branch}, what the remote last showed this clone for this branch - it has no upstream set`
+      };
+    }
+  }
+
   const fallback = commit("refs/remotes/origin/HEAD");
   if (fallback !== null) {
-    return { ref: fallback, why: "origin/HEAD, the remote's default branch - this branch has no upstream yet" };
+    return { ref: fallback, why: "origin/HEAD, the remote's default branch - this branch has never been pushed" };
   }
 
   return {
@@ -388,17 +564,31 @@ export function checkOutgoing({ cwd = process.cwd(), extra = [], baseline = "" }
     };
   }
 
+  // Resolved ONCE, and handed to everything below. The diff, the messages and the
+  // pervasiveness count have to be asking about the same left side: measuring "already
+  // published" against one ref while reading "what is leaving" from another is a gate that
+  // cannot be reasoned about, and the ranges used to be guessed separately from the baseline.
+  const published = publishedBaseline(cwd, baseline);
+
   /** @type {{ file: string, term: string, text: string, kind: "file" | "message" }[]} */
   const hits = [];
-  for (const line of addedLines(outgoingDiff(cwd))) {
-    for (const found of findTerms(line.text, terms)) {
-      hits.push({ file: line.file, term: found.term, text: found.text, kind: "file" });
+  // Scanned a FILE at a time rather than a line at a time. findTerms compiles one regular
+  // expression per term per call and splits the text on newlines itself, so calling it per
+  // line compiled the whole term list again for every added line. Measured on the largest
+  // repository this guard runs in, on the first-push path that now reads the whole tree:
+  // 5.8 seconds per line against 0.5 seconds per file, and on a five-thousand-file repository
+  // 4.3 minutes against 11 seconds. The batching is not a refinement, it is what keeps the
+  // honest scan below the threshold where somebody reaches for --no-verify. Same result
+  // either way: findTerms already reports the individual line it matched.
+  for (const [file, lines] of groupByFile(addedLines(outgoingDiff(cwd, published.ref)))) {
+    for (const found of findTerms(lines.join("\n"), terms)) {
+      hits.push({ file, term: found.term, text: found.text, kind: "file" });
     }
   }
   // The half git diff cannot show. Tagged, because the two need different fixes: a file is
   // edited, a message needs a rebase - and being told "it is in the diff" when it is not is
   // how somebody concludes the guard is wrong and pushes anyway.
-  for (const commit of outgoingMessages(cwd)) {
+  for (const commit of outgoingMessages(cwd, published.ref)) {
     for (const found of findTerms(commit.text, terms)) {
       hits.push({ file: `commit ${commit.sha.slice(0, 8)} (message)`, term: found.term, text: found.text, kind: "message" });
     }
@@ -406,7 +596,6 @@ export function checkOutgoing({ cwd = process.cwd(), extra = [], baseline = "" }
 
   // Measured only for terms that actually hit, so a clean push pays nothing for it, and
   // measured against what the REMOTE publishes - never against the commit being pushed.
-  const published = publishedBaseline(cwd, baseline);
   const split = partitionHits(hits, (term) => alreadyInRepo(cwd, term, published.ref));
 
   return { checked: true, why: visibility.why, sources, terms: terms.length, baseline: published, ...split };
@@ -572,9 +761,15 @@ export function report(result) {
   if (result.baseline && result.baseline.ref === null) {
     lines.push(
       "Nothing is published from this branch yet, so there is no baseline to",
-      "measure against and every term counts as new. A word that is ordinary",
-      "vocabulary on the default branch is NOT discounted here. Push the branch",
-      "once it has an upstream and the discount comes back.",
+      "measure against. Two things follow, and both are deliberate.",
+      "",
+      "THE WHOLE REPOSITORY WAS READ, not just the latest commits - with nothing",
+      "published, everything here is leaving for the first time. That is why this",
+      "push took longer than usual, and it happens once.",
+      "",
+      "EVERY TERM COUNTS AS NEW. A word that is ordinary vocabulary on the default",
+      "branch is NOT discounted here, because there is no default branch to read it",
+      "from. Once the branch has been pushed the discount comes back.",
       ""
     );
   }

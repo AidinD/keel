@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -16,6 +16,7 @@ import {
   checkOutgoing,
   checkText,
   findTerms,
+  outgoingDiff,
   outgoingMessages,
   parseMessages,
   partitionHits,
@@ -24,7 +25,8 @@ import {
   report
 } from '../src/privacy/index.mjs'
 
-const HOOKS = join(fileURLToPath(new URL('..', import.meta.url)), 'hooks')
+const keelRoot = fileURLToPath(new URL('..', import.meta.url))
+const HOOKS = join(keelRoot, 'hooks')
 
 /*
  * The guard that replaced a rule.
@@ -927,11 +929,12 @@ test('a branch with no published baseline blocks rather than passes', () => {
     git('add', '-A')
     git('commit', '-qm', 'everything on this branch is new')
 
-    // Staged rather than committed only so the outgoing range has something to read: with no
-    // upstream and no origin/HEAD, the diff falls back to the working tree. What is being
-    // pinned is the verdict, not that fallback.
+    // This used to be staged rather than committed, because the diff then fell back to the
+    // working tree and a committed file was invisible - the workaround was the bug, and it is
+    // pinned on its own further down. Committed now, which is the shape a push actually has.
     writeFileSync(join(dir, 'fixture5.js'), 'const owner = "Quenmark"\n')
     git('add', '-A')
+    git('commit', '-qm', 'one more')
 
     onlyExtraTerms(dir)
     const push = checkOutgoing({ cwd: dir, extra: ['Quenmark'] })
@@ -991,6 +994,277 @@ test('only a ref the remote could have written counts as a baseline', () => {
       remoteTip,
       'the all-zero sha means the remote ref does not exist, so it is ignored rather than trusted'
     )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+/*
+ * The second hole, and the worse one.
+ *
+ * `outgoingDiff` decides WHAT IS LEAVING. Its range ladder ended in a bare `git diff HEAD`,
+ * which compares the WORKING TREE against HEAD - and that is empty when everything is
+ * committed. So a repository with no upstream, no `origin/HEAD` and fewer than twenty-one
+ * commits produced an empty diff, and the gate reported a clean push it had never looked at.
+ *
+ * `outgoingMessages` ended in `git log -1`, which reads only the newest message, and both
+ * ladders carried `HEAD~20..HEAD`, which silently drops everything older than the twentieth
+ * commit.
+ *
+ * Worse than the pervasiveness false pass in three ways. It printed nothing, so there was no
+ * line to notice. It needed no threshold to be cleared - any content at all went unseen. And
+ * it lands on a FIRST PUSH TO A NEW REMOTE, which is both the moment the guard is meant to be
+ * installed and the moment when every line in the repository is unreviewed.
+ *
+ * The fix is to ask publishedBaseline what the remote has, and when the answer is "nothing",
+ * to diff against the EMPTY TREE rather than against the working tree. Nothing published means
+ * the whole repository is outgoing, so the whole repository is what gets read.
+ */
+
+/**
+ * A repository with no remote at all, which is where a guard is installed.
+ *
+ * @param {string} prefix
+ */
+function repoWithNoRemote(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  execFileSync('git', ['init', '-q', '-b', 'main', dir], { windowsHide: true })
+  const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true })
+  git('config', 'user.email', 'test@keel.local')
+  git('config', 'user.name', 'keel test')
+  return { dir, git }
+}
+
+test('a first push scans the whole repository, because nothing in it has been published', () => {
+  /*
+   * THE BUG, as small as it goes. One commit, no upstream, no origin/HEAD, a clean working
+   * tree, and a private name sitting in a committed file. Every range in the old ladder failed
+   * down to `git diff HEAD`, which compares the working tree against HEAD and is empty when
+   * there is nothing uncommitted - so the check returned zero hits and the push went through
+   * without anything having been read.
+   */
+  const { dir, git } = repoWithNoRemote('keel-firstpush-')
+  try {
+    writeFileSync(join(dir, 'fixture.js'), 'const owner = "Quenmark"\n')
+    git('add', '-A')
+    git('commit', '-qm', 'the only commit')
+
+    onlyExtraTerms(dir)
+    const result = checkOutgoing({ cwd: dir, extra: ['Quenmark'] })
+
+    assert.equal(result.checked, true)
+    assert.equal(result.baseline?.ref, null, 'nothing is published from here')
+    assert.ok(
+      result.hits.some((hit) => hit.term === 'Quenmark' && hit.file === 'fixture.js'),
+      `a committed file is outgoing when nothing is published (${JSON.stringify(result)})`
+    )
+  } finally {
+    forgetPrivateData()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('with nothing published, every commit message is outgoing - not only the newest', () => {
+  /*
+   * The mirror of the same fallback. `git log -1` reads one message, so a name in the message
+   * of the first of three commits was invisible, and a commit message is the half no amount of
+   * editing the working tree can fix.
+   */
+  const { dir, git } = repoWithNoRemote('keel-firstpush-msg-')
+  try {
+    writeFileSync(join(dir, 'a.js'), 'const a = 1\n')
+    git('add', '-A')
+    git('commit', '-qm', 'pairing with Quenmark on the loader')
+    writeFileSync(join(dir, 'b.js'), 'const b = 2\n')
+    git('add', '-A')
+    git('commit', '-qm', 'second')
+    writeFileSync(join(dir, 'c.js'), 'const c = 3\n')
+    git('add', '-A')
+    git('commit', '-qm', 'third')
+
+    const messages = outgoingMessages(dir)
+    assert.equal(messages.length, 3, `all three commits are outgoing (${JSON.stringify(messages.map((m) => m.text))})`)
+
+    onlyExtraTerms(dir)
+    const result = checkOutgoing({ cwd: dir, extra: ['Quenmark'] })
+    const message = result.hits.find((hit) => hit.kind === 'message')
+    assert.ok(message, `the oldest message is read too (${JSON.stringify(result.hits)})`)
+    assert.equal(message.term, 'Quenmark')
+  } finally {
+    forgetPrivateData()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('more than twenty outgoing commits are all read, not the most recent twenty', () => {
+  /*
+   * `HEAD~20..HEAD` was a guess at "recent" standing in for a baseline nobody had resolved.
+   * Twenty-one outgoing commits is not exotic - a branch worked on for an afternoon gets
+   * there - and everything older than the twentieth was dropped without a word. With the
+   * baseline resolved properly the rung has nothing left to do, so it is gone: either the
+   * remote has a ref, and that ref is the left side, or it has none, and the empty tree is.
+   */
+  const { dir, git } = repoWithNoRemote('keel-twenty-')
+  try {
+    writeFileSync(join(dir, 'early.js'), 'const owner = "Quenmark"\n')
+    git('add', '-A')
+    git('commit', '-qm', 'the first commit mentions Quenmark in its message too')
+    for (let n = 2; n <= 25; n += 1) {
+      writeFileSync(join(dir, 'churn.js'), `let churn = ${n}\n`)
+      git('add', '-A')
+      git('commit', '-qm', `ordinary commit ${n}`)
+    }
+    assert.equal(git('rev-list', '--count', 'HEAD').trim(), '25', 'more than twenty commits are outgoing')
+
+    onlyExtraTerms(dir)
+    const result = checkOutgoing({ cwd: dir, extra: ['Quenmark'] })
+
+    assert.ok(
+      result.hits.some((hit) => hit.kind === 'file' && hit.file === 'early.js'),
+      `the file from the first commit is still outgoing (${JSON.stringify(result.hits)})`
+    )
+    assert.ok(
+      result.hits.some((hit) => hit.kind === 'message'),
+      `and so is the message of the first commit (${JSON.stringify(result.hits)})`
+    )
+  } finally {
+    forgetPrivateData()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a push bigger than a megabyte is read rather than silently abandoned', () => {
+  /*
+   * Found while fixing the fallback above, and independent of it. Neither git read set
+   * `maxBuffer`, and node's default is one megabyte: a larger diff threw ENOBUFS, which the
+   * ladder caught and treated exactly like "this range does not exist", falling through to the
+   * empty working-tree diff. A push of any size at all was therefore unchecked, on a branch
+   * with a perfectly good upstream. Same silent-empty-diff failure, a different way in.
+   */
+  const { dir, work, git } = repoWithRemote('keel-bigdiff-')
+  try {
+    writeFileSync(join(work, 'readme.md'), 'the seed\n')
+    git('add', '-A')
+    git('commit', '-qm', 'seed')
+    git('push', '-q', '-u', 'origin', 'main')
+
+    // Comfortably past node's one-megabyte default, in ordinary text lines.
+    writeFileSync(join(work, 'bulk.js'), Array.from({ length: 60000 }, (_, i) => `const filler${i} = ${i}`).join('\n'))
+    writeFileSync(join(work, 'fixture.js'), 'const owner = "Quenmark"\n')
+    git('add', '-A')
+    git('commit', '-qm', 'a large change')
+
+    const diff = outgoingDiff(work)
+    assert.ok(diff.length > 1024 * 1024, `the diff really is over a megabyte (${diff.length} chars)`)
+
+    onlyExtraTerms(dir)
+    const result = checkOutgoing({ cwd: work, extra: ['Quenmark'] })
+    assert.ok(
+      result.hits.some((hit) => hit.term === 'Quenmark'),
+      `a name in a large push is still found (${JSON.stringify(result.hits)})`
+    )
+  } finally {
+    forgetPrivateData()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a branch pushed without -u still has a published baseline to measure against', () => {
+  /*
+   * The cost control for the fix above. Scanning the whole repository is the honest answer
+   * when nothing is published, and it is only the honest answer while that stays true.
+   * `git push origin main` without `-u` sets no upstream, so before this rung every such push
+   * would keep paying the whole-tree scan for ever - and a gate that is slow on every push is
+   * a gate that gets `--no-verify`. That push writes `refs/remotes/origin/main` all the same,
+   * and a remote-tracking ref is by definition something the remote has already shown this
+   * clone: the same guarantee origin/HEAD rests on, and a more precise one.
+   */
+  const { dir, work, git } = repoWithRemote('keel-nou-')
+  try {
+    writeFileSync(join(work, 'readme.md'), 'the seed\n')
+    git('add', '-A')
+    git('commit', '-qm', 'seed')
+    git('push', '-q', 'origin', 'main')
+    const remoteTip = git('rev-parse', 'refs/remotes/origin/main').trim()
+
+    let hasUpstream = true
+    try {
+      git('rev-parse', '--symbolic-full-name', '@{upstream}')
+    } catch {
+      hasUpstream = false
+    }
+    assert.equal(hasUpstream, false, 'pushing without -u sets no upstream, which is the case under test')
+
+    const resolved = publishedBaseline(work)
+    assert.equal(resolved.ref, remoteTip, `the remote-tracking ref for this branch is the baseline (${resolved.why})`)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a real push into a real remote is refused by the real hook', () => {
+  /*
+   * Not a unit test. The bug was that the gate looked at the wrong thing and said nothing, and
+   * every layer between `git push` and the comparison is a place that can go on saying nothing:
+   * the hook resolving keel out of node_modules, the environment a hook inherits, git's own
+   * exit handling. So this installs the canonical hook into a repository, points the private
+   * data at a directory holding one invented term, and runs `git push` for real.
+   *
+   * Before the fix this push SUCCEEDED, with `[privacy] clean` on stdout.
+   */
+  const { dir, work, git } = repoWithRemote('keel-e2e-')
+  try {
+    // The canonical hooks, copied the way a sibling carries them - a hook cannot be loaded out
+    // of node_modules, because it has to run in a clone where nothing is installed.
+    mkdirSync(join(work, '.githooks'), { recursive: true })
+    copyFileSync(join(HOOKS, 'pre-push'), join(work, '.githooks', 'pre-push'))
+    copyFileSync(join(HOOKS, 'no-private-names.mjs'), join(work, '.githooks', 'no-private-names.mjs'))
+    git('config', 'core.hooksPath', '.githooks')
+
+    // `keel/privacy` has to resolve from inside the repository, as it does in a sibling.
+    mkdirSync(join(work, 'node_modules'), { recursive: true })
+    symlinkSync(keelRoot, join(work, 'node_modules', 'keel'), process.platform === 'win32' ? 'junction' : 'dir')
+
+    // One term, in the file that exists for terms no roster knows.
+    const tend = join(dir, 'tend')
+    mkdirSync(tend, { recursive: true })
+    writeFileSync(join(tend, 'private-terms.txt'), 'Quenmark\n')
+
+    writeFileSync(join(work, 'fixture.js'), 'const owner = "Quenmark"\n')
+    git('add', '-A')
+    git('commit', '-qm', 'the only commit')
+
+    const env = {
+      ...process.env,
+      TEND_DATA_DIR: tend,
+      NIB_DATA_DIR: join(dir, 'no-nib'),
+      HELM_META_HOME: join(dir, 'no-meta')
+    }
+
+    let pushed = true
+    let output = ''
+    try {
+      output = execFileSync('git', ['-C', work, 'push', '-u', 'origin', 'main'], {
+        encoding: 'utf8',
+        env,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+    } catch (error) {
+      pushed = false
+      output = `${error.stdout ?? ''}${error.stderr ?? ''}`
+    }
+
+    assert.equal(pushed, false, `the push is refused (${output})`)
+    assert.match(output, /Quenmark/, `and says which term (${output})`)
+    assert.match(output, /no baseline/, `and why a first push has no vocabulary discount (${output})`)
+
+    // And the remote really did not get it - the point of a pre-push hook.
+    const onRemote = execFileSync('git', ['-C', join(dir, 'remote.git'), 'branch', '--list'], {
+      encoding: 'utf8',
+      windowsHide: true
+    })
+    assert.equal(onRemote.trim(), '', 'nothing reached the remote')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

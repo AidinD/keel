@@ -2,6 +2,99 @@
 
 Newest first. Each entry records the decision, what else was considered, and why.
 
+## 2026-09-17 - The push gate answered "clean" on a first push it had never read
+
+Found by the report on the fix in the entry below this one, and left alone at the time. It is the worse of the two.
+
+`outgoingDiff` decides **what is leaving**, and it decided it with a ladder of guessed ranges: `@{push}..HEAD`, then `origin/HEAD..HEAD`, then `HEAD~20..HEAD`, then a bare `git diff --unified=0 HEAD`.
+Each rung was tried in turn and each failure was swallowed.
+The last rung is the one that mattered.
+`git diff HEAD` compares the **working tree** against HEAD, and that is **empty when everything is committed**.
+So a repository with no upstream, no `origin/HEAD` and fewer than twenty-one commits produced an empty diff, and the gate reported a clean push having read nothing at all.
+
+Measured before anything was changed: a one-commit repository containing a private term returned zero hits, and a real `git push` through the real hook **succeeded**, printing `[privacy] clean - 1 private terms checked against this push`.
+`outgoingMessages` carried the mirror of the same fallback in `git log -1`, so only the newest commit message was ever read.
+
+**Why this is worse than that false pass.**
+That one needed a term to clear two pervasiveness thresholds, and it printed a line saying what it was doing, so there was something to notice.
+This one needed nothing to be true and printed nothing.
+And it lands on a **first push to a new remote** - which is exactly where the house rule puts this guard, into every repository at creation, and exactly the moment when every line in the repository is new and none of it has been reviewed.
+The gate was least able to see at the only moment it had everything to look at.
+
+**The decision: with no baseline, the left side of the diff is the empty tree.**
+`publishedBaseline` already answers "what has the remote shown this clone", and it already answers `null` when the answer is nothing.
+If the remote publishes nothing, then the whole repository is outgoing, so the whole repository is what gets read - `git diff <empty tree> HEAD`, and `git log HEAD` for every commit message rather than the newest one.
+The empty tree's object id is asked of git rather than hardcoded, because the well-known `4b825dc...` is the SHA-1 value and a repository created with `--object-format=sha256` has a different one.
+A first push is now slow and thorough instead of instant and blind, and that is the intended direction.
+
+**`HEAD~20..HEAD` is gone rather than kept.**
+Twenty was a guess at "recent" standing in for a baseline nobody had resolved, and with the baseline resolved it has nothing left to do: either the remote has a ref, which beats any guess, or it has none, and the empty tree is the honest answer rather than an arbitrary depth.
+Keeping it would leave a rung that silently drops the twenty-first commit and everything behind it, which is the same class of failure as the one being fixed.
+More than twenty outgoing commits is an ordinary afternoon's work, not an edge case.
+The bare working-tree rung is gone for a different reason: nothing uncommitted can be pushed, so it never answered this function's question at all. `checkText` is what asks about content that is not committed yet.
+
+**What this replaces.** The three range ladders - one in `outgoingDiff`, one in `outgoingMessages`, and the baseline resolution in `publishedBaseline` - were three answers to one question, and two of them were guesses.
+`publishedBaseline` is now the only answer. It is resolved **once** in `checkOutgoing` and handed to the diff, the messages and the pervasiveness count, so all three ask about the same left side.
+Measuring "already published" against one ref while reading "what is leaving" from another was a gate that could not be reasoned about.
+
+**Found on the way, and independent: a push over a megabyte was also unchecked.**
+Neither git read set `maxBuffer`, and node's default is one megabyte.
+A larger diff threw `ENOBUFS`, the ladder caught it exactly as it caught "this range does not exist", and fell through to the empty working-tree comparison.
+So a large push on a branch with a perfectly good upstream read nothing either - the same silent-empty-diff failure through a different door, and one that fires in the steady state rather than once per repository.
+Both reads now take a 256 MB ceiling, and past it they are allowed to **throw**: the hook reports a broken check loudly and lets the push through, which is a visible degradation, and silence is the thing this whole entry is about.
+The one benign failure, an unborn `HEAD` with no commits to push, is told apart explicitly rather than by swallowing everything.
+
+**The cost, measured, because a gate that takes a minute gets `--no-verify` and a bypassed gate is worse than the bug.**
+Real `git push` through the real hook, into a real bare remote, with the real derived terms (42 on this machine):
+
+| repository | files | commits | first push, no baseline |
+|---|---|---|---|
+| keel | 87 | 57 | 1.2 s |
+| jot | 84 | 140 | 1.2 s |
+| helm - the largest the gate runs in | 542 | 958 | **2.0 s** |
+| a 1400-file library repository | 1415 | 1302 | 1.7 s |
+| the largest repository reachable at all | 4978 | 2636 | 16.4 s |
+
+An ordinary push, once a baseline exists, is ~1.1 s and does not grow with the repository - it is bounded by the size of the push, which is the shape it always had.
+Two seconds once in a repository's life is not a number anybody reaches for `--no-verify` over.
+Sixteen seconds on a seven-million-line repository is, but that is a repository this guard does not run in, it happens exactly once, and reporting the number is the honest answer rather than quietly capping the scan.
+
+**Which made one performance change part of the fix rather than a refinement.**
+`checkOutgoing` called `findTerms` once per added line, and `findTerms` compiles one regular expression per term per call - so the whole term list was recompiled for every line in the diff.
+That is invisible at the size of an ordinary push and ruinous at the size of a repository.
+Measured on the whole-tree path: 5.8 s per line against 0.5 s per file on helm, and **4.3 minutes against 11 seconds** on the 4978-file repository.
+So the scan is batched a file at a time, which is the same result either way - `findTerms` already splits on newlines and reports the individual line it matched.
+Without it the honest scan would have been squarely in `--no-verify` territory and the fix would have been self-defeating.
+
+**And one new rung in `publishedBaseline`, as the cost control.**
+`refs/remotes/origin/<this branch>`, tried after `@{upstream}` and before `origin/HEAD`.
+`git push origin main` without `-u` sets no upstream and is an ordinary thing to type, yet it updates the remote-tracking ref all the same - so before this rung such a branch had no baseline and would have paid the whole-tree scan on **every** push for ever, which is exactly the recurring cost that gets a gate disabled.
+It is still `refs/remotes/`, so it carries the same guarantee as every rung above it: only the remote writes it, and only from what it already has.
+It is also strictly more precise than the rung below - a feature branch's own published tip rather than the default branch's.
+
+**What was rejected.**
+
+*Scanning with `git grep` instead of a diff on the no-baseline path.*
+The obvious thought, since `alreadyInRepo` already greps and C beats JavaScript regexes.
+Measured: 27 s against 17 s on the 4978-file repository and 7.3 s against 1.2 s on helm, because it is one process per term and each walks the whole tree.
+It was slower **and** it would have been a second definition of a hit, with no added-line concept and no line text to report - two ways to answer one question, which is the thing this codebase keeps having to undo.
+
+*Capping the whole-tree scan at some number of files or bytes.*
+A cap is the bug again with a threshold on it: past the limit the gate goes quiet, and the repositories big enough to trip it are the ones with the most to hide.
+Reporting the number and letting the push be slow is the honest version, and the refusal now says out loud that the whole repository was read and that it happens once.
+
+*Falling back to the working tree when there is no baseline.*
+That is what the code did. It is why the entry exists.
+
+*Editing the hook.*
+The hook file is pinned byte-for-byte across nine repositories, so changing it is a rollout rather than an edit.
+Everything here is inside the shared package, which reaches all nine through `npm install`, exactly as that fix did.
+`outgoingDiff` and `outgoingMessages` take the baseline as an optional second argument and resolve their own when it is left out, so every existing caller keeps working unchanged.
+
+**The reproduction is the deliverable, and one of them is a real push.**
+Six tests, all of which failed before the change: the one-commit repository that returned zero hits; the older commit message that `git log -1` could not see; twenty-five outgoing commits where the first one's file and message were both dropped; the megabyte diff; the branch pushed without `-u`; and an end-to-end case that installs the canonical hook into a repository, resolves `keel` out of `node_modules` the way a sibling does, and runs `git push` for real.
+That last one is the one that matters: every layer between `git push` and the comparison is a place that can go on saying nothing, and before the change it said `[privacy] clean` and pushed.
+
 ## 2026-09-17 - The push gate was asking the commit being pushed whether the commit being pushed was already public
 
 The pervasiveness measure - the rule that stops the gate refusing the ninety-fourth occurrence of a word the repository already publishes - counted occurrences in `HEAD`.

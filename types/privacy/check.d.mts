@@ -9,6 +9,12 @@
  * It only looks at what is about to leave. Scanning the whole tree on every push
  * would turn a hook into a chore and, worse, would fail on history it cannot
  * change, teaching everybody to pass `--no-verify`.
+ *
+ * "What is about to leave" is measured against what the remote has already shown this clone,
+ * and it therefore means the WHOLE REPOSITORY on a first push, when the remote has shown it
+ * nothing. That is not an exception to the paragraph above: on a first push there is no
+ * history it cannot change, and one slow push in a repository's life is the price of the
+ * guard being able to see anything at all at the moment everything is new.
  */
 /**
  * Is this repository visible to anybody?
@@ -29,14 +35,50 @@ export declare function isPublic(cwd: string): {
 /**
  * The diff about to be pushed, as text.
  *
- * `@{push}..HEAD` is what is actually ahead of the tracked remote branch. When
- * there is no upstream yet - a brand new branch - everything on it is new, so
- * the comparison falls back to the default branch.
+ * ## The silent empty diff this replaces (2026-09-17)
+ *
+ * There used to be a ladder of guessed ranges here - `@{push}..HEAD`, then `origin/HEAD..HEAD`,
+ * then `HEAD~20..HEAD`, then a bare `git diff HEAD` - each rung tried in turn and each failure
+ * swallowed. The last rung is the one that mattered: `git diff HEAD` compares the WORKING TREE
+ * against HEAD, and that is EMPTY when everything is committed. So a repository with no
+ * upstream, no `origin/HEAD` and fewer than twenty-one commits handed back an empty diff, and
+ * the gate reported a clean push having read nothing at all.
+ *
+ * That is not an exotic shape. It is a repository on its FIRST PUSH TO A NEW REMOTE, which is
+ * exactly where the house rule puts this guard - into every repository at creation - and
+ * exactly the moment when every line in it is new and none of it has been reviewed. The gate
+ * was least able to see at the only moment it had everything to look at, and it printed
+ * nothing while failing.
+ *
+ * ## What the left side is now
+ *
+ * Whatever publishedBaseline resolved, and nothing guessed. When it resolved a ref, that ref
+ * is a thing the remote has already shown this clone, so everything between it and HEAD is
+ * what is leaving. When it resolved NOTHING, the honest left side is the EMPTY TREE: if the
+ * remote publishes nothing then the whole repository is outgoing, so the whole repository is
+ * what gets read. Slower on a first push, and the first push is the one worth being slow for.
+ *
+ * ## `HEAD~20..HEAD` is gone rather than kept
+ *
+ * Twenty was a guess at "recent" standing in for a baseline nobody had resolved, and it has
+ * nothing left to do: either the remote has a ref, and that beats any guess, or it has none,
+ * and the empty tree is the answer rather than an arbitrary depth. Keeping it would leave a
+ * rung that silently drops the twenty-first commit and everything behind it, which is the same
+ * class of failure as the one above. More than twenty outgoing commits is an ordinary
+ * afternoon's work.
+ *
+ * ## And the working tree is gone too
+ *
+ * Nothing uncommitted can be pushed, so a comparison against the working tree never answered
+ * this function's question. checkText is what asks about content that is not committed yet.
  *
  * @param {string} cwd
+ * @param {string | null} [baseline] A ref the remote already publishes, from
+ *   publishedBaseline. Left out it is resolved here; `null` means the remote has nothing, and
+ *   the whole repository is read.
  * @returns {string}
  */
-export declare function outgoingDiff(cwd: string): string;
+export declare function outgoingDiff(cwd: string, baseline?: string | null): string;
 /**
  * Only the lines being added. A removal that mentions a name is a line being
  * taken out, which is the fix rather than the problem.
@@ -48,6 +90,19 @@ export declare function addedLines(diff: string): {
     file: string;
     text: string;
 }[];
+/**
+ * The added lines of one diff, gathered under the file they belong to.
+ *
+ * Exists so the scan can run once per file instead of once per line - see the note at the
+ * call site for the measurement that made that necessary rather than merely tidy.
+ *
+ * @param {{ file: string, text: string }[]} added
+ * @returns {Map<string, string[]>}
+ */
+export declare function groupByFile(added: {
+    file: string;
+    text: string;
+}[]): Map<string, string[]>;
 /**
  * The messages of the commits about to be pushed.
  *
@@ -62,12 +117,18 @@ export declare function addedLines(diff: string): {
  * first name in sixteen files AND in two commit messages, and this check could only ever have
  * seen the first kind.
  *
- * Same ranges as the diff, and the same reason for each fallback.
+ * Same baseline as the diff, and the same reason for it - see outgoingDiff. It carried the
+ * mirror of that function's silent fallback: `git log -1` reads the NEWEST message and nothing
+ * else, so with no upstream and no `origin/HEAD` a name in the message of any earlier commit
+ * was invisible. With no baseline, every commit's message is outgoing, because every commit is.
  *
  * @param {string} cwd
+ * @param {string | null} [baseline] A ref the remote already publishes, from
+ *   publishedBaseline. Left out it is resolved here; `null` means the remote has nothing, so
+ *   the whole history is read.
  * @returns {{ sha: string, text: string }[]}
  */
-export declare function outgoingMessages(cwd: string): {
+export declare function outgoingMessages(cwd: string, baseline?: string | null): {
     sha: string;
     text: string;
 }[];
@@ -117,7 +178,14 @@ export declare const PERVASIVE_MIN_FILES = 3;
  *     sha on stdin, and what the remote says it has beats anything re-derived here.
  *  2. `@{push}`, which is where this branch actually pushes to under a triangular setup.
  *  3. `@{upstream}`, the ordinary case.
- *  4. `origin/HEAD`, for a branch that has no upstream YET. The remote's default branch is
+ *  4. `refs/remotes/origin/<this branch>`, for a branch that has been pushed but never
+ *     tracked. `git push origin main` without `-u` sets no upstream and is an ordinary thing
+ *     to type, yet it updates the remote-tracking ref all the same - so the remote HAS shown
+ *     this clone that content, and it is this branch's content rather than some other
+ *     branch's. Added when the diff started falling back to the whole repository: without it
+ *     such a branch would pay a whole-tree scan on every push for ever, and a gate that is
+ *     slow every time is a gate that gets `--no-verify`.
+ *  5. `origin/HEAD`, for a branch that has no upstream YET. The remote's default branch is
  *     genuinely published, so a word that is all over it is still the codebase's vocabulary,
  *     and refusing a first push over one would be the false positive that gets a gate disabled.
  *
