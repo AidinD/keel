@@ -103,7 +103,17 @@ const ALLOWED = new Set([
   // Same admission as the three above: THIS WORD IS NOT PROTECTED HERE. The alternative was
   // rewording prose to dodge the guard, and a guard people write around is one that stops
   // being read.
-  "ownership"
+  "ownership",
+  // A Nib sub-folder name and, independently, ordinary English. Run with word-boundary
+  // matching against keel's own tracked source (scripts/audit-private-terms.mjs), it is the
+  // only one of the 43 derived terms that hits anything at all: over a hundred hits, every one
+  // of them prose ("read the file", "already read", "the read path") rather than a leak.
+  //
+  // keel is protected today only by the pervasiveness measure in check.mjs, which discounts a
+  // term already spread across enough files - and that is not a defence for a NEW document in
+  // a repository that has never used the word, which this measurement showed gets refused over
+  // an ordinary sentence. Same admission as the four above: THIS WORD IS NOT PROTECTED HERE.
+  "read"
 ]);
 
 /**

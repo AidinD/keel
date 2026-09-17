@@ -432,6 +432,70 @@ test('a folder named after an everyday word is not turned into a term', () => {
   }
 })
 
+test('a Nib folder named Read does not refuse an ordinary technical sentence using the word "read"', () => {
+  /*
+   * The measured false positive that motivated the fix. `Read` is derived as a private term
+   * because it is a Nib sub-folder name, and it is also ordinary English. Run with
+   * word-boundary matching against keel's own tracked source (the same measurement
+   * scripts/audit-private-terms.mjs performs), it is the only one of the 43 derived terms that
+   * hits anything at all - over a hundred times, every one of them ordinary prose ("read the
+   * file", "already read", "the read path") rather than a leak.
+   *
+   * keel is protected today only because that many hits make the term "pervasive" (see
+   * PERVASIVE_MIN_HITS / PERVASIVE_MIN_FILES in check.mjs) - a NEW document in a repository
+   * that has never used the word gets no such protection, and this is the reproduction: a
+   * brand-new repository, one file, one ordinary sentence, no pervasiveness to hide behind.
+   */
+  const dir = mkdtempSync(join(tmpdir(), 'keel-privacy-read-'))
+  const repo = join(dir, 'repo')
+  try {
+    mkdirSync(join(dir, 'nib'), { recursive: true })
+    writeFileSync(
+      join(dir, 'nib', 'index.json'),
+      JSON.stringify({
+        categories: [{ name: 'Documents', subs: [{ name: 'Read' }, { name: 'Testperson' }] }]
+      })
+    )
+    mkdirSync(repo, { recursive: true })
+    execFileSync('git', ['init', '-q'], { cwd: repo })
+
+    process.env.NIB_DATA_DIR = join(dir, 'nib')
+    process.env.TEND_DATA_DIR = join(dir, 'no-tend')
+    process.env.HELM_META_HOME = join(dir, 'no-meta-home')
+
+    const { terms } = privateTerms()
+    assert.ok(terms.includes('Testperson'), 'the control: a real name is still derived')
+
+    const result = checkText({
+      text: 'Open the config file, read the first line, and stop once the header is read.',
+      cwd: repo,
+      label: 'NOTES.md'
+    })
+    assert.equal(result.checked, true)
+    assert.deepEqual(
+      result.hits,
+      [],
+      'a folder name that is also ordinary English must not refuse ordinary prose in a repository with no history to protect it'
+    )
+
+    // And the control the other way: a genuine private name, in the same kind of sentence and
+    // the same fresh, non-pervasive repository, is still refused - this is not passing because
+    // the check stopped working.
+    const stillCaught = checkText({
+      text: 'Testperson reviewed the change before it shipped.',
+      cwd: repo,
+      label: 'NOTES.md'
+    })
+    assert.equal(stillCaught.hits.length, 1, 'a real name is still caught under the same conditions')
+    assert.equal(stillCaught.hits[0].term, 'Testperson')
+  } finally {
+    delete process.env.NIB_DATA_DIR
+    delete process.env.TEND_DATA_DIR
+    delete process.env.HELM_META_HOME
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('a multi-word Nib folder is a book, not a person', () => {
   // "Manager's Path" split into words contributed `Path`, which is in almost
   // every source file ever written. Sub-folders only, and only single words.
