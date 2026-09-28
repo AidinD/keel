@@ -47,7 +47,7 @@ const canonicalPrePush = readFileSync(join(keel, 'hooks', 'pre-push'), 'utf8')
  * drifts without anyone noticing. Each must run after the asset guard and before
  * anything with a side effect, such as Loom's version bump.
  */
-const ADDED_FILE_HOOKS = ['require-file-header.mjs']
+const ADDED_FILE_HOOKS = ['require-file-header.mjs', 'no-generic-names.mjs']
 const canonicalPreCommit = readFileSync(join(keel, 'hooks', 'pre-commit'), 'utf8')
 
 /** Siblings that are actually on this disk. */

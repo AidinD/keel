@@ -37,7 +37,7 @@ function sandbox() {
   git(root, 'config', 'user.name', 'Test')
   git(root, 'config', 'core.autocrlf', 'false')
   mkdirSync(join(root, '.githooks'))
-  for (const file of ['pre-commit', 'no-leaky-assets.mjs', 'require-file-header.mjs']) {
+  for (const file of ['pre-commit', 'no-leaky-assets.mjs', 'require-file-header.mjs', 'no-generic-names.mjs']) {
     copyFileSync(join(hooks, file), join(root, '.githooks', file))
   }
   chmodSync(join(root, '.githooks', 'pre-commit'), 0o755)
@@ -204,6 +204,104 @@ test('through the real pre-commit, a headerless file blocks and --no-verify stil
   git(root, 'config', 'core.hooksPath', '.githooks')
   stage(root, { 'src/timeline.mjs': BODY })
   assert.throws(() => git(root, 'commit', '--quiet', '-m', 'first'), /new files have no header/)
+  git(root, 'commit', '--quiet', '--no-verify', '-m', 'escape hatch')
+  assert.match(git(root, 'log', '--oneline'), /escape hatch/)
+})
+
+/**
+ * Stage files in a fresh sandbox and run the name lint over them.
+ *
+ * @param {Record<string, string>} files
+ */
+function names(files) {
+  const root = sandbox()
+  stage(root, files)
+  return run(root, 'no-generic-names.mjs')
+}
+
+test('each forbidden word is caught in a new file name', () => {
+  const cases = {
+    'src/SessionManager.ts': 'manager',
+    'src/click-handler.mjs': 'handler',
+    'src/utils.js': 'utils',
+    'src/string_utils.mjs': 'utils',
+    'src/data.mjs': 'data',
+    'src/process.ts': 'process'
+  }
+  for (const [path, word] of Object.entries(cases)) {
+    const result = names({ [path]: 'export const ok = 1\n' })
+    assert.equal(result.code, 1, `${path} should be refused for ${word}`)
+    assert.match(result.output, new RegExp(`uses "${word}"`), path)
+  }
+})
+
+test('each forbidden word is caught in an exported symbol', () => {
+  const cases = [
+    ['export class SessionManager {}', 'manager'],
+    ['export default class ClickHandler {}', 'handler'],
+    ['export async function onSaveHandler() {}', 'handler'],
+    ['export const stringUtils = {}', 'utils'],
+    ['export interface DateUtils { x: number }', 'utils'],
+    ['export const data = []', 'data'],
+    ['export function process() {}', 'process'],
+    ['const local = 1\nexport { local as data }', 'data'],
+    ['exports.process = () => 1', 'process'],
+    ['module.exports.TaskManager = {}', 'manager']
+  ]
+  for (const [text, word] of cases) {
+    const result = names({ 'src/timeline.ts': text + '\n' })
+    assert.equal(result.code, 1, `should refuse: ${text}`)
+    assert.match(result.output, new RegExp(`uses "${word}"`), text)
+  }
+})
+
+test('data and process as ordinary words, and specific names, pass', () => {
+  const text = [
+    'export const metadata = {}',
+    'export function processQueue() {}',
+    'export const userData = {}',
+    'export function handleClick() {}',
+    'export class SessionStore {}',
+    "export { data } from './elsewhere'",
+    'const manager = 1'
+  ].join('\n')
+  assertPassed(names({ 'src/timeline.ts': text + '\n', 'src/metadata.mjs': 'export const a = 1\n' }))
+})
+
+test('a modified file is never asked to rename anything', () => {
+  const root = sandbox()
+  stage(root, { 'src/utils.mjs': 'export const data = 1\n' })
+  git(root, 'commit', '--quiet', '--no-verify', '-m', 'before the rule')
+  stage(root, { 'src/utils.mjs': 'export const data = 1\nexport const process = 2\n' })
+  assertPassed(run(root, 'no-generic-names.mjs'))
+})
+
+test('non-source and exempt files are not linted', () => {
+  assertPassed(
+    names({
+      'docs/utils.md': 'x\n',
+      'test/data.json': '{}\n',
+      'types/manager.d.ts': 'export declare const data: number\n',
+      'test/fixtures/handler.mjs': 'export const data = 1\n',
+      'vendor/utils.js': 'export const data = 1\n'
+    })
+  )
+})
+
+test('a broken name lint reports and lets the commit through', () => {
+  const outside = mkdtempSync(join(tmpdir(), 'keel-norepo-'))
+  mkdirSync(join(outside, '.githooks'))
+  copyFileSync(join(hooks, 'no-generic-names.mjs'), join(outside, '.githooks', 'no-generic-names.mjs'))
+  const result = run(outside, 'no-generic-names.mjs')
+  assert.equal(result.code, 0)
+  assert.match(result.output, /could not run/)
+})
+
+test('through the real pre-commit, a generic name blocks and --no-verify still passes', () => {
+  const root = sandbox()
+  git(root, 'config', 'core.hooksPath', '.githooks')
+  stage(root, { 'src/utils.mjs': 'export const ok = 1\n' })
+  assert.throws(() => git(root, 'commit', '--quiet', '-m', 'first'), /say nothing a search can find/)
   git(root, 'commit', '--quiet', '--no-verify', '-m', 'escape hatch')
   assert.match(git(root, 'log', '--oneline'), /escape hatch/)
 })
