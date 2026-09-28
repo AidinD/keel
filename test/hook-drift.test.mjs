@@ -40,6 +40,16 @@ const canonicalGuard = readFileSync(join(keel, 'hooks', 'no-leaky-assets.mjs'), 
 const canonicalPrivacy = readFileSync(join(keel, 'hooks', 'no-private-names.mjs'), 'utf8')
 const canonicalPrePush = readFileSync(join(keel, 'hooks', 'pre-push'), 'utf8')
 
+/*
+ * The pre-commit hooks that look only at ADDED files, rolled out 2026-09-28 to
+ * enforce the header and naming rules. Pinned for the same reason as the rest:
+ * a rule without a check is a reminder, and a copied check without this test
+ * drifts without anyone noticing. Each must run after the asset guard and before
+ * anything with a side effect, such as Loom's version bump.
+ */
+const ADDED_FILE_HOOKS = ['require-file-header.mjs']
+const canonicalPreCommit = readFileSync(join(keel, 'hooks', 'pre-commit'), 'utf8')
+
 /** Siblings that are actually on this disk. */
 const present = SIBLINGS.filter((name) => existsSync(join(tools, name, 'package.json')))
 
@@ -160,6 +170,45 @@ test('the canonical pre-push runs the guard and nothing else first', () => {
   assert.equal(meaningful(canonicalPrePush)[0], 'node .githooks/no-private-names.mjs || exit 1')
 })
 
+test('every sibling on this disk carries the added-file hooks, byte for byte', () => {
+  const drifted = []
+  for (const name of present) {
+    for (const hook of ADDED_FILE_HOOKS) {
+      const path = join(tools, name, '.githooks', hook)
+      if (!existsSync(path)) {
+        drifted.push(`${name}: ${hook} MISSING`)
+      } else if (readFileSync(path, 'utf8') !== readFileSync(join(keel, 'hooks', hook), 'utf8')) {
+        drifted.push(`${name}: ${hook} drifted from keel/hooks`)
+      }
+    }
+  }
+  assert.deepEqual(drifted, [], `re-copy from keel/hooks: ${drifted.join(', ')}`)
+})
+
+test('every pre-commit runs the added-file hooks fatally, before anything with a side effect', () => {
+  const bad = []
+  const scripts = [['keel/hooks', canonicalPreCommit], ...present.map((name) => {
+    const path = join(tools, name, '.githooks', 'pre-commit')
+    return [name, existsSync(path) ? readFileSync(path, 'utf8') : '']
+  })]
+  for (const [name, body] of scripts) {
+    const lines = meaningful(body).filter((line) => line !== '#!/bin/sh')
+    // The guards form an unbroken run at the top: the asset guard, then these.
+    const guards = ['no-leaky-assets.mjs', ...ADDED_FILE_HOOKS].map(
+      (hook) => `node .githooks/${hook} || exit 1`
+    )
+    const head = lines.slice(0, guards.length)
+    for (const guard of guards.slice(1)) {
+      if (!lines.includes(guard)) {
+        bad.push(`${name}: never runs "${guard}"`)
+      } else if (!head.includes(guard)) {
+        bad.push(`${name}: "${guard}" runs after a command with a possible side effect`)
+      }
+    }
+  }
+  assert.deepEqual(bad, [], bad.join('; '))
+})
+
 /**
  * A shell script's lines with the blanks and the comments taken out.
  *
@@ -186,7 +235,7 @@ test('keel protects itself, which it did not until 2026-09-01', () => {
    * Checked here against keel's own paths rather than by adding it to that list: the
    * list is "siblings beside keel", and keel is not beside itself.
    */
-  for (const file of ['no-private-names.mjs', 'pre-push', 'no-leaky-assets.mjs', 'pre-commit']) {
+  for (const file of ['no-private-names.mjs', 'pre-push', 'no-leaky-assets.mjs', 'pre-commit', ...ADDED_FILE_HOOKS]) {
     assert.ok(existsSync(join(keel, '.githooks', file)), `keel's own .githooks is missing ${file}`)
   }
   assert.equal(
@@ -199,4 +248,16 @@ test('keel protects itself, which it did not until 2026-09-01', () => {
     canonicalPrePush,
     "keel's own pre-push has drifted from the canonical one it ships"
   )
+  assert.equal(
+    readFileSync(join(keel, '.githooks', 'pre-commit'), 'utf8'),
+    canonicalPreCommit,
+    "keel's own pre-commit has drifted from the canonical one it ships"
+  )
+  for (const hook of ADDED_FILE_HOOKS) {
+    assert.equal(
+      readFileSync(join(keel, '.githooks', hook), 'utf8'),
+      readFileSync(join(keel, 'hooks', hook), 'utf8'),
+      `keel's own ${hook} has drifted from the canonical one it ships`
+    )
+  }
 })
