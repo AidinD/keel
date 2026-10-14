@@ -80,6 +80,27 @@
  * confused the answer. So `cwd` defaults to somewhere with no project in it,
  * and a caller that genuinely wants a project's own instructions has to say so.
  *
+ * ## Images go in the same way, as one message of content blocks
+ *
+ * A plain-text stdin has no way to carry a picture, and the tools are off, so a
+ * call cannot be pointed at a file to open either. What the CLI does accept is
+ * `--input-format stream-json`: one line holding a whole user message, whose
+ * content is the text followed by base64 image blocks - the Messages API's own
+ * shape. Measured on the cheap tier with one 1,500-pixel screenshot and a
+ * two-field schema: the schema honoured, the picture read correctly, 0.4 cents.
+ *
+ * That input format only works with `--output-format stream-json`, which in
+ * turn requires `--verbose`, so the answer arrives as a series of events rather
+ * than one object. Only the final `result` event is kept - it is the same
+ * object `--output-format json` prints, so everything after it is shared. The
+ * rest (init, thinking, the assistant turns) is dropped as it arrives. It is
+ * found by its `type`, not by position or prefix: measured, the result event's
+ * first key is `duration_api_ms`, not `type`.
+ *
+ * A call without images is unchanged, deliberately. The plain path is the
+ * measured one, and nothing about a text question gets better by going through
+ * the event stream.
+ *
  * ## What it is not
  *
  * Not a session. There is no conversation, no resume, no streaming, no tool use.
@@ -129,6 +150,20 @@ const DEFAULT_SYSTEM =
   'around it - no preamble, no restating the question, no offer to do more.'
 
 /**
+ * The image types the model accepts. Anything else is refused before spawning,
+ * because the CLI's own answer to an SVG is an API error several seconds later.
+ */
+const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+
+/**
+ * @typedef {object} AskImage
+ * @property {string} mediaType One of image/png, image/jpeg, image/gif, image/webp.
+ * @property {string} data The file's bytes, base64-encoded.
+ * @property {string} [label] Text placed immediately before the image, so the
+ *   prompt can refer to it by name ("Screenshot 2") rather than by position.
+ */
+
+/**
  * @typedef {object} AskOptions
  * @property {string} prompt What to ask. Everything the model needs, in one
  *   string. Sent on stdin, so there is no length limit to design around - a
@@ -142,6 +177,9 @@ const DEFAULT_SYSTEM =
  * @property {"low" | "medium" | "high"} [effort]
  * @property {Record<string, any>} [schema] JSON Schema. Given one, the answer is
  *   validated by the CLI and comes back parsed.
+ * @property {AskImage[]} [images] Pictures to look at, sent after the prompt in
+ *   the order given. Their presence switches the call to stream-json input - see
+ *   the header.
  * @property {string} [cwd] Where to run. Defaults to a directory with no
  *   project in it, so no CLAUDE.md is dragged into the question. Pass one only
  *   when the project's own instructions are genuinely part of what you are asking.
@@ -170,6 +208,7 @@ export function ask({
   system,
   effort,
   schema,
+  images = [],
   cwd = tmpdir(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
   spawnImpl = spawn
@@ -180,11 +219,20 @@ export function ask({
       return
     }
 
+    const unsupported = images.find((image) => !IMAGE_TYPES.has(image?.mediaType))
+    if (unsupported !== undefined) {
+      resolve({ ok: false, reason: `Claude cannot read an image of type ${unsupported?.mediaType}.` })
+      return
+    }
+    const stream = images.length > 0
+
     const binary = resolveClaudeBinary()
 
     // `-p` with no argument: the prompt arrives on stdin instead - see the
     // header. A long transcript does not fit on a Windows command line.
-    const args = ['-p', '--model', model, '--output-format', 'json']
+    const args = stream
+      ? ['-p', '--model', model, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
+      : ['-p', '--model', model, '--output-format', 'json']
     if (schema !== undefined) {
       args.push('--json-schema', JSON.stringify(schema))
     }
@@ -240,10 +288,14 @@ export function ask({
      * there is nothing to do here but not crash.
      */
     child.stdin?.on('error', () => {})
-    child.stdin?.end(prompt)
+    child.stdin?.end(stream ? userMessage(prompt, images) : prompt)
 
     let out = ''
     let err = ''
+    // Stream mode only: the unfinished tail of the last chunk, and the one
+    // event worth keeping.
+    let pending = ''
+    let result = ''
     let settled = false
 
     /**
@@ -271,6 +323,14 @@ export function ask({
     }, timeoutMs)
 
     child.stdout?.on('data', (chunk) => {
+      if (stream) {
+        const lines = (pending + String(chunk)).split('\n')
+        pending = lines.pop() ?? ''
+        for (const line of lines) {
+          result = resultEvent(line) ?? result
+        }
+        return
+      }
       if (out.length < MAX_OUTPUT_BYTES) {
         out += String(chunk)
       }
@@ -286,9 +346,52 @@ export function ask({
     })
 
     child.on('close', () => {
+      if (stream) {
+        out = resultEvent(pending) ?? result
+      }
       finish(readAnswer({ out, err, model, schema: schema !== undefined }))
     })
   })
+}
+
+/**
+ * The prompt and its images as the single line `--input-format stream-json` reads.
+ *
+ * @param {string} prompt
+ * @param {AskImage[]} images
+ * @returns {string}
+ */
+export function userMessage(prompt, images) {
+  /** @type {any[]} */
+  const content = [{ type: 'text', text: prompt }]
+  for (const image of images) {
+    if (typeof image.label === 'string' && image.label.trim() !== '') {
+      content.push({ type: 'text', text: image.label })
+    }
+    content.push({ type: 'image', source: { type: 'base64', media_type: image.mediaType, data: image.data } })
+  }
+  return `${JSON.stringify({ type: 'user', message: { role: 'user', content } })}\n`
+}
+
+/**
+ * The line itself when it is the final `result` event, otherwise null.
+ *
+ * Checked by parsing rather than by prefix, because key order in the CLI's JSON
+ * is not a contract.
+ *
+ * @param {string} line
+ * @returns {string | null}
+ */
+function resultEvent(line) {
+  const text = line.trim()
+  if (!text.startsWith('{')) {
+    return null
+  }
+  try {
+    return JSON.parse(text)?.type === 'result' ? text : null
+  } catch {
+    return null
+  }
 }
 
 /**

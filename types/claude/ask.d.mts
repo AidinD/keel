@@ -80,6 +80,27 @@
  * confused the answer. So `cwd` defaults to somewhere with no project in it,
  * and a caller that genuinely wants a project's own instructions has to say so.
  *
+ * ## Images go in the same way, as one message of content blocks
+ *
+ * A plain-text stdin has no way to carry a picture, and the tools are off, so a
+ * call cannot be pointed at a file to open either. What the CLI does accept is
+ * `--input-format stream-json`: one line holding a whole user message, whose
+ * content is the text followed by base64 image blocks - the Messages API's own
+ * shape. Measured on the cheap tier with one 1,500-pixel screenshot and a
+ * two-field schema: the schema honoured, the picture read correctly, 0.4 cents.
+ *
+ * That input format only works with `--output-format stream-json`, which in
+ * turn requires `--verbose`, so the answer arrives as a series of events rather
+ * than one object. Only the final `result` event is kept - it is the same
+ * object `--output-format json` prints, so everything after it is shared. The
+ * rest (init, thinking, the assistant turns) is dropped as it arrives. It is
+ * found by its `type`, not by position or prefix: measured, the result event's
+ * first key is `duration_api_ms`, not `type`.
+ *
+ * A call without images is unchanged, deliberately. The plain path is the
+ * measured one, and nothing about a text question gets better by going through
+ * the event stream.
+ *
  * ## What it is not
  *
  * Not a session. There is no conversation, no resume, no streaming, no tool use.
@@ -103,6 +124,21 @@
 import { spawn } from 'node:child_process';
 /** A model call that has not answered in this long is not going to. */
 export declare const DEFAULT_TIMEOUT_MS = 90000;
+export type AskImage = {
+    /**
+     * One of image/png, image/jpeg, image/gif, image/webp.
+     */
+    mediaType: string;
+    /**
+     * The file's bytes, base64-encoded.
+     */
+    data: string;
+    /**
+     * Text placed immediately before the image, so the
+     * prompt can refer to it by name ("Screenshot 2") rather than by position.
+     */
+    label?: string;
+};
 export type AskOptions = {
     /**
      * What to ask. Everything the model needs, in one
@@ -129,6 +165,12 @@ export type AskOptions = {
      */
     schema?: Record<string, any>;
     /**
+     * Pictures to look at, sent after the prompt in
+     * the order given. Their presence switches the call to stream-json input - see
+     * the header.
+     */
+    images?: AskImage[];
+    /**
      * Where to run. Defaults to a directory with no
      * project in it, so no CLAUDE.md is dragged into the question. Pass one only
      * when the project's own instructions are genuinely part of what you are asking.
@@ -150,6 +192,13 @@ export type AskResult = {
     reason: string;
 };
 /**
+ * @typedef {object} AskImage
+ * @property {string} mediaType One of image/png, image/jpeg, image/gif, image/webp.
+ * @property {string} data The file's bytes, base64-encoded.
+ * @property {string} [label] Text placed immediately before the image, so the
+ *   prompt can refer to it by name ("Screenshot 2") rather than by position.
+ */
+/**
  * @typedef {object} AskOptions
  * @property {string} prompt What to ask. Everything the model needs, in one
  *   string. Sent on stdin, so there is no length limit to design around - a
@@ -163,6 +212,9 @@ export type AskResult = {
  * @property {"low" | "medium" | "high"} [effort]
  * @property {Record<string, any>} [schema] JSON Schema. Given one, the answer is
  *   validated by the CLI and comes back parsed.
+ * @property {AskImage[]} [images] Pictures to look at, sent after the prompt in
+ *   the order given. Their presence switches the call to stream-json input - see
+ *   the header.
  * @property {string} [cwd] Where to run. Defaults to a directory with no
  *   project in it, so no CLAUDE.md is dragged into the question. Pass one only
  *   when the project's own instructions are genuinely part of what you are asking.
@@ -183,7 +235,15 @@ export type AskResult = {
  * @param {AskOptions} options
  * @returns {Promise<AskResult>}
  */
-export declare function ask({ prompt, model, system, effort, schema, cwd, timeoutMs, spawnImpl }: AskOptions): Promise<AskResult>;
+export declare function ask({ prompt, model, system, effort, schema, images, cwd, timeoutMs, spawnImpl }: AskOptions): Promise<AskResult>;
+/**
+ * The prompt and its images as the single line `--input-format stream-json` reads.
+ *
+ * @param {string} prompt
+ * @param {AskImage[]} images
+ * @returns {string}
+ */
+export declare function userMessage(prompt: string, images: AskImage[]): string;
 /**
  * Turn whatever the process printed into an answer or a reason.
  *

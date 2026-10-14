@@ -2,6 +2,20 @@
 
 Newest first. Each entry records the decision, what else was considered, and why.
 
+## 2026-10-14 - `ask` takes images, through stream-json input
+
+Nib's meeting summary was told "you cannot see the screenshots" because `ask` sent only text. The screenshots are the moments he chose to mark during a meeting, so a summary that cannot see them misses what the meeting was looking at.
+
+**The decision: an optional `images` array, and with it `--input-format stream-json`.** One stdin line holds a whole user message - the prompt, then each image (with an optional label just before it) as a base64 content block. That input format only runs with `--output-format stream-json`, and that only with `--verbose`, so the answer comes back as events. The last `result` event is kept; it is the same object the plain path prints, so `readAnswer` is unchanged. Measured: a 1,500-pixel screenshot on the cheap tier read correctly with the schema honoured, 0.4 cents, three runs out of three.
+
+**Considered and rejected:**
+- *Turning the Read tool on and passing file paths.* That brings back tool definitions, which is the cost this module exists to strip, and a permission question about which files the call may open.
+- *Moving every call to stream-json.* The plain path is the measured one. A text-only call stays exactly as it was.
+
+The result event is found by parsing each line's `type`, not by prefix: its first key is `duration_api_ms`. An image type the model cannot read (SVG, BMP) is refused before spawning rather than failing as an API error.
+
+One run during development came back with nothing on stdout and exit 0, and could not be reproduced in four more. It surfaces as "Claude Code printed nothing at all", which is a reason rather than a wrong answer.
+
 ## 2026-09-17 - The push gate answered "clean" on a first push it had never read
 
 Found by the report on the fix in the entry below this one, and left alone at the time. It is the worse of the two.

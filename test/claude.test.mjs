@@ -482,3 +482,122 @@ test('a very long detail is cut rather than filling the window', () => {
   assert.ok(result.reason.length < 320, `reason was ${result.reason.length} chars`)
   assert.match(result.reason, /…\)$/)
 })
+
+/* ---------------------------------------------------------------- images -- */
+
+/** The event stream `--output-format stream-json --verbose` prints, result last. */
+function cliStream(result) {
+  return [
+    JSON.stringify({ type: 'system', subtype: 'init' }),
+    JSON.stringify({ type: 'assistant', message: { content: [] } }),
+    // Measured: the real result event does not lead with `type`.
+    JSON.stringify({ duration_api_ms: 1, ...JSON.parse(cliJson(result)) })
+  ].join('\n') + '\n'
+}
+
+const PIXEL = { mediaType: 'image/png', data: 'iVBORw0KGgo=' }
+
+test('a call with images goes in as one stream-json message, text first', async () => {
+  /** @type {string[]} */
+  let seen = []
+  /** @type {any} */
+  let child
+  const answer = await ask({
+    prompt: 'what is on screen',
+    model: 'test-model',
+    schema: { type: 'object' },
+    images: [{ ...PIXEL, label: 'Screenshot 1:' }, PIXEL],
+    spawnImpl: (_path, args) => {
+      seen = args
+      child = fakeChild({ stdout: cliStream({ structured_output: { ok: 1 }, total_cost_usd: 0.004 }) })
+      return child
+    }
+  })
+
+  assert.equal(seen[seen.indexOf('--input-format') + 1], 'stream-json')
+  assert.equal(seen[seen.indexOf('--output-format') + 1], 'stream-json')
+  assert.ok(seen.includes('--verbose'), 'stream-json output under -p refuses to run without --verbose')
+  assert.ok(seen.includes('--tools'), 'the stripping applies to an image call too')
+
+  const sent = JSON.parse(child.stdin.written)
+  assert.equal(sent.type, 'user')
+  assert.deepEqual(
+    sent.message.content.map((/** @type {any} */ block) => block.type),
+    ['text', 'text', 'image', 'image'],
+    'the prompt, then each label immediately before its own image'
+  )
+  assert.equal(sent.message.content[0].text, 'what is on screen')
+  assert.equal(sent.message.content[1].text, 'Screenshot 1:')
+  assert.equal(sent.message.content[2].source.media_type, 'image/png')
+  assert.ok(child.stdin.written.endsWith('\n'))
+
+  assert.equal(answer.ok, true)
+  assert.deepEqual(answer.value, { ok: 1 })
+  assert.equal(answer.costUsd, 0.004)
+})
+
+test('a call without images keeps the plain path', async () => {
+  /** @type {string[]} */
+  let seen = []
+  await ask({
+    prompt: 'anything',
+    model: 'test-model',
+    images: [],
+    spawnImpl: (_path, args) => {
+      seen = args
+      return fakeChild({ stdout: cliJson({ result: 'fine' }) })
+    }
+  })
+  assert.ok(!seen.includes('--input-format'))
+  assert.equal(seen[seen.indexOf('--output-format') + 1], 'json')
+})
+
+test('the result event is found however the stream is chunked', async () => {
+  const stream = cliStream({ result: 'split' })
+  const answer = await ask({
+    prompt: 'anything',
+    model: 'test-model',
+    images: [PIXEL],
+    spawnImpl: () => {
+      const child = fakeChild({ silent: true })
+      queueMicrotask(() => {
+        // Byte-sized pieces, and the last line without its newline.
+        for (const piece of stream.trimEnd().match(/[\s\S]{1,7}/g) ?? []) {
+          child.stdout.emit('data', piece)
+        }
+        child.emit('close', 0)
+      })
+      return child
+    }
+  })
+  assert.equal(answer.ok, true)
+  assert.equal(answer.value, 'split')
+})
+
+test('a stream with no result event is a reason, not a success', async () => {
+  const answer = await ask({
+    prompt: 'anything',
+    model: 'test-model',
+    images: [PIXEL],
+    spawnImpl: () =>
+      fakeChild({ stdout: JSON.stringify({ type: 'system', subtype: 'init' }) + '\n', stderr: 'it broke' })
+  })
+  assert.equal(answer.ok, false)
+  assert.match(answer.reason, /it broke/)
+})
+
+test('an image type the model cannot read is refused before anything is spawned', async () => {
+  let spawned = false
+  const answer = await ask({
+    prompt: 'anything',
+    model: 'test-model',
+    images: [{ mediaType: 'image/svg+xml', data: 'PHN2Zz4=' }],
+    spawnImpl: () => {
+      spawned = true
+      return fakeChild({ stdout: cliJson({ result: 'fine' }) })
+    }
+  })
+  assert.equal(spawned, false)
+  assert.equal(answer.ok, false)
+  assert.match(answer.reason, /svg/)
+})
