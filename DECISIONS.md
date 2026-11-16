@@ -2,6 +2,18 @@
 
 Newest first. Each entry records the decision, what else was considered, and why.
 
+## 2026-11-16 - `diarize`: where the voice models are, and how voices meet whisper's words
+
+Nib imports meetings recorded on a phone - one microphone, so the channel trick that labels its own recordings cannot work - and separates the voices locally with sherpa-onnx. Nib's DECISIONS.md has the comparison of engines and embedding models and the measurements.
+
+**The split: keel names the models and does the merge; the app owns the engine.** `keel/diarize` resolves `<whisper root>/diarize/` the same way `keel/whisper` resolves the whisper payload, reports a missing model by file name, builds the sherpa-onnx configuration, and `labelSegments` puts whisper's segments together with the voice turns. The engine itself is the `sherpa-onnx-node` native addon, a dependency of the app: only the app knows how it is packaged (asar unpacking) and which process should carry minutes of CPU. keel stays dependency-free.
+
+**`parseSegment` keeps the milliseconds.** `startMs` and `endMs` are added beside the `HH:MM:SS` strings, which stay exactly as they were for every caller that stores them. The merge needs the fraction; nothing else changes.
+
+**`labelSegments` moves whisper's edges onto the voice edges first.** The Swedish whisper model prints every segment boundary to the whole second, and a reply that starts at 26.9 s printed as 26.0 overlaps the previous speaker for most of its first second. Edges within a second of a measured voice boundary are moved onto it; then the segment goes to whoever spoke longest in it; a segment still spanning two voices is cut between sentences only. Voices are renumbered 1, 2, 3 in the order they first speak.
+
+**Considered and rejected:** word-level timestamps from whisper (`-ml 1`) - worse, since the model spreads words across pauses it did not transcribe; cutting a segment inside a sentence by time - a word given to the wrong person reads as that person having said it.
+
 ## 2026-10-14 - `ask` takes images, through stream-json input
 
 Nib's meeting summary was told "you cannot see the screenshots" because `ask` sent only text. The screenshots are the moments he chose to mark during a meeting, so a summary that cannot see them misses what the meeting was looking at.

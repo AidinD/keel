@@ -49,6 +49,9 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 /** Model file per language. The names are what is actually on disk today. */
 /** @typedef {'sv' | 'en'} WhisperLanguage */
+/**
+ * @typedef {{ start: string, end: string, startMs: number, endMs: number, text: string, speaker?: string }} WhisperSegment
+ */
 
 /** @type {Record<WhisperLanguage, string>} */
 const MODELS = {
@@ -248,7 +251,13 @@ export function wavChannels(file) {
 }
 
 /** `[00:00:03.100 --> 00:00:06.000]  text` - what whisper-cli prints per segment. */
-const SEGMENT = /^\[(\d{2}:\d{2}:\d{2})\.\d{3} --> (\d{2}:\d{2}:\d{2})\.\d{3}\]\s+(.*)$/
+const SEGMENT = /^\[(\d{2}:\d{2}:\d{2})\.(\d{3}) --> (\d{2}:\d{2}:\d{2})\.(\d{3})\]\s+(.*)$/
+
+/** `00:01:02` and `500` as milliseconds. */
+function millis(/** @type {string} */ clock, /** @type {string} */ fraction) {
+  const [h, m, s] = clock.split(':').map(Number)
+  return ((h * 60 + m) * 60 + s) * 1000 + Number(fraction)
+}
 
 /** What `-di` puts in front of the words: `(speaker 0)`, or `(speaker ?)`. */
 const SPEAKER = /^\(speaker (\d+|\?)\)\s*/
@@ -261,24 +270,32 @@ const SPEAKER = /^\(speaker (\d+|\?)\)\s*/
  * us - it already has, between builds - and it is the one part of this that a
  * machine with no engine installed can still check.
  *
+ * `start` and `end` stay whole seconds, because that is what a transcript prints
+ * and what every note already stores. `startMs` and `endMs` carry the fraction
+ * whisper dropped from them, for a caller lining the words up against something
+ * measured more finely - see `keel/diarize`, which matches segments to voices
+ * and gets a turn wrong by a whole second without them.
+ *
  * The label comes off the words rather than staying in them. `(speaker 0)` is
  * whisper's prefix and belongs to the segment, not to the sentence: left in the
  * text it would be read aloud by a summary pass, hit by a reader searching for a
  * word, and counted in every word count downstream.
  *
  * @param {string} line
- * @returns {{ start: string, end: string, text: string, speaker?: string } | null}
+ * @returns {WhisperSegment | null}
  */
 export function parseSegment(line) {
   const match = line.trim().match(SEGMENT)
   if (match === null) {
     return null
   }
-  const spoken = match[3].trim()
+  const spoken = match[5].trim()
   const who = spoken.match(SPEAKER)
   return {
     start: match[1],
-    end: match[2],
+    end: match[3],
+    startMs: millis(match[1], match[2]),
+    endMs: millis(match[3], match[4]),
     text: who === null ? spoken : spoken.slice(who[0].length),
     ...(who === null ? {} : { speaker: who[1] })
   }
@@ -304,7 +321,7 @@ export function parseSegment(line) {
  * @param {(fraction: number) => void} [args.onProgress]
  * @param {string[]} [args.roots]        Extra places to look - see whisperCandidates.
  * @param {NodeJS.ProcessEnv} [args.env]
- * @returns {Promise<{ segments: { start: string, end: string, text: string, speaker?: string }[], text: string }>}
+ * @returns {Promise<{ segments: WhisperSegment[], text: string }>}
  */
 export function transcribe({ file, language, seconds = 0, onProgress, roots = [], env = process.env }) {
   const status = whisperStatus(language, { env, roots })
@@ -343,7 +360,7 @@ export function transcribe({ file, language, seconds = 0, onProgress, roots = []
       { env, windowsHide: true }
     )
 
-    /** @type {{ start: string, end: string, text: string, speaker?: string }[]} */
+    /** @type {WhisperSegment[]} */
     const segments = []
     let stdout = ''
     let stderr = ''

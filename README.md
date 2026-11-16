@@ -47,6 +47,8 @@ not a total.
 | `keel/storage` | Atomic writes that survive Dropbox, BOM-safe JSON reads, data-dir resolution | runtime |
 | `keel/secret` | One unsynced file of credentials, read-only, permissioned per app | runtime |
 | `keel/claude` | One structured question to Claude Code, on its own sign-in - no API key | runtime |
+| `keel/whisper` | Finds whisper.cpp and its models outside every repo, and runs a transcription | runtime |
+| `keel/diarize` | Finds the voice models beside whisper's, configures sherpa-onnx, and gives whisper's segments to the voices | runtime |
 
 That is the planned set. See [DECISIONS.md](DECISIONS.md) for why each one has
 the shape it does.

@@ -40,6 +40,14 @@
  * made before this looks like.
  */
 export type WhisperLanguage = 'sv' | 'en';
+export type WhisperSegment = {
+    start: string;
+    end: string;
+    startMs: number;
+    endMs: number;
+    text: string;
+    speaker?: string;
+};
 /**
  * Where the binary and the models live.
  *
@@ -153,20 +161,21 @@ export declare function wavChannels(file: string): number;
  * us - it already has, between builds - and it is the one part of this that a
  * machine with no engine installed can still check.
  *
+ * `start` and `end` stay whole seconds, because that is what a transcript prints
+ * and what every note already stores. `startMs` and `endMs` carry the fraction
+ * whisper dropped from them, for a caller lining the words up against something
+ * measured more finely - see `keel/diarize`, which matches segments to voices
+ * and gets a turn wrong by a whole second without them.
+ *
  * The label comes off the words rather than staying in them. `(speaker 0)` is
  * whisper's prefix and belongs to the segment, not to the sentence: left in the
  * text it would be read aloud by a summary pass, hit by a reader searching for a
  * word, and counted in every word count downstream.
  *
  * @param {string} line
- * @returns {{ start: string, end: string, text: string, speaker?: string } | null}
+ * @returns {WhisperSegment | null}
  */
-export declare function parseSegment(line: string): {
-    start: string;
-    end: string;
-    text: string;
-    speaker?: string;
-} | null;
+export declare function parseSegment(line: string): WhisperSegment | null;
 /**
  * Transcribe one 16kHz WAV, mono or stereo.
  *
@@ -187,7 +196,7 @@ export declare function parseSegment(line: string): {
  * @param {(fraction: number) => void} [args.onProgress]
  * @param {string[]} [args.roots]        Extra places to look - see whisperCandidates.
  * @param {NodeJS.ProcessEnv} [args.env]
- * @returns {Promise<{ segments: { start: string, end: string, text: string, speaker?: string }[], text: string }>}
+ * @returns {Promise<{ segments: WhisperSegment[], text: string }>}
  */
 export declare function transcribe({ file, language, seconds, onProgress, roots, env }: {
     file: string;
@@ -197,11 +206,6 @@ export declare function transcribe({ file, language, seconds, onProgress, roots,
     roots?: string[];
     env?: NodeJS.ProcessEnv;
 }): Promise<{
-    segments: {
-        start: string;
-        end: string;
-        text: string;
-        speaker?: string;
-    }[];
+    segments: WhisperSegment[];
     text: string;
 }>;

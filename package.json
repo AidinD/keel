@@ -1,6 +1,6 @@
 {
   "name": "keel",
-  "version": "0.1.28",
+  "version": "0.1.29",
   "description": "The shared layer under Aidin's desktop suite: icon pipeline, window chrome, shell CSS, release guards, storage primitives, credential reads.",
   "license": "MIT",
   "type": "module",
@@ -12,6 +12,10 @@
     "./claude": {
       "types": "./types/claude/index.d.mts",
       "default": "./src/claude/index.mjs"
+    },
+    "./diarize": {
+      "types": "./types/diarize/index.d.mts",
+      "default": "./src/diarize/index.mjs"
     },
     "./icon": {
       "types": "./types/icon/index.d.mts",

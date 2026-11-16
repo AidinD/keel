@@ -204,7 +204,13 @@ describe('how many channels a file has', () => {
 describe('reading a line of output', () => {
   it('takes the timestamps and the words off a plain segment', () => {
     const segment = parseSegment('[00:00:03.100 --> 00:00:06.000]  Hej och valkommen.')
-    assert.deepEqual(segment, { start: '00:00:03', end: '00:00:06', text: 'Hej och valkommen.' })
+    assert.deepEqual(segment, {
+      start: '00:00:03',
+      end: '00:00:06',
+      startMs: 3100,
+      endMs: 6000,
+      text: 'Hej och valkommen.'
+    })
   })
 
   it('lifts the speaker out of the words rather than leaving it in them', () => {
@@ -227,6 +233,15 @@ describe('reading a line of output', () => {
     // "there were, and this segment could not be told apart".
     const segment = parseSegment('[00:00:00.000 --> 00:00:02.000]  Ingen etikett har.')
     assert.equal('speaker' in (segment ?? {}), false)
+  })
+
+  it('keeps the fraction of a second the clock strings drop', () => {
+    // A voice turn is matched to the words by time, and a whole-second clock
+    // puts a short reply on the wrong side of the turn.
+    const segment = parseSegment('[01:02:03.450 --> 01:02:04.005]  Ja.')
+    assert.equal(segment?.start, '01:02:03')
+    assert.equal(segment?.startMs, 3723450)
+    assert.equal(segment?.endMs, 3724005)
   })
 
   it('ignores every line that is not a segment', () => {
