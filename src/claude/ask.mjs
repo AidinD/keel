@@ -189,7 +189,7 @@ const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp
 
 /**
  * @typedef {{ ok: true, value: any, model: string, costUsd: number | null }
- *   | { ok: false, reason: string }} AskResult
+ *   | { ok: false, reason: string, signedOut?: true }} AskResult
  */
 
 /**
@@ -446,6 +446,8 @@ function failure(detail, prefix) {
   if (SIGNED_OUT.some((sign) => text.includes(sign))) {
     return {
       ok: false,
+      // For a caller with a button: see sign-in.mjs.
+      signedOut: true,
       reason:
         'Claude Code is signed out on this machine, so there is nothing to ask. ' +
         'Run `claude auth login` in a terminal, then try again. ' +

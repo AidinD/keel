@@ -190,6 +190,7 @@ export type AskResult = {
 } | {
     ok: false;
     reason: string;
+    signedOut?: true;
 };
 /**
  * @typedef {object} AskImage
@@ -223,7 +224,7 @@ export type AskResult = {
  */
 /**
  * @typedef {{ ok: true, value: any, model: string, costUsd: number | null }
- *   | { ok: false, reason: string }} AskResult
+ *   | { ok: false, reason: string, signedOut?: true }} AskResult
  */
 /**
  * Ask once and resolve with the answer, or with a reason there isn't one.

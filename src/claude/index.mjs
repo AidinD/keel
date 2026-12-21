@@ -22,3 +22,4 @@
 
 export { ask, readAnswer, DEFAULT_TIMEOUT_MS } from './ask.mjs'
 export { CLAUDE_BINARY_VARIABLE, forgetClaudeBinary, resolveClaudeBinary } from './binary.mjs'
+export { SIGN_IN_TIMEOUT_MS, signIn, signedIn } from './sign-in.mjs'

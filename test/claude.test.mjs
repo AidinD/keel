@@ -426,6 +426,8 @@ test('a signed-out machine is reported as a login to do, not as an app error', (
   // The original is kept: it is the only thing that separates an expired
   // session from something new that merely looks like one.
   assert.match(result.reason, /OAuth session expired/)
+  // And marked, so an app can put a Sign in button beside it - see sign-in.test.mjs.
+  assert.equal(result.signedOut, true)
 })
 
 test('and the same when it arrives on stderr with nothing on stdout', () => {
@@ -441,6 +443,7 @@ test('and the same when it arrives on stderr with nothing on stdout', () => {
 })
 
 test('a rejected key is a different message, because the fix is different', () => {
+  assert.equal(readAnswer({ out: "", err: "invalid x-api-key", model: "x", schema: false }).signedOut, undefined)
   // Telling somebody to log in when their key is wrong sends them somewhere
   // that will not help.
   const result = readAnswer({
