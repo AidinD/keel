@@ -73,7 +73,8 @@ onWindows('the login opens in a window of its own, and is done when the status s
   const window = fake.calls[0]
   assert.equal(window.command, 'cmd.exe')
   // `start /wait` is what gives it a console and keeps cmd alive until it closes.
-  assert.equal(window.args.at(-1), `"start "Sign in" /wait "${STUB}" auth login"`)
+  // Through `cmd /c`, which closes the window when the program ends; `start` on a .cmd would use /K.
+  assert.equal(window.args.at(-1), `"start "Sign in" /wait cmd.exe /d /c "${STUB}" auth login"`)
   assert.equal(window.options.windowsVerbatimArguments, true)
   // Done without the window having closed: after "Login successful" it waits for Enter.
   assert.ok(fake.calls.slice(1).every((call) => call.args.join(' ') === 'auth status'))

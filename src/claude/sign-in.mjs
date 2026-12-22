@@ -112,8 +112,14 @@ export function signIn({
      * how closing the window is noticed. Verbatim arguments, quoted here:
      * Node's own quoting would escape the inner quotes into something `start`
      * reads as the title.
+     *
+     * Through `cmd /c` inside the window rather than `start` on the binary
+     * itself: `start` runs a .cmd under `cmd /K`, which keeps the window open
+     * after the script ends - so with an npm shim for Claude Code, or a stand-in
+     * in a test, the window never closed and nothing was ever noticed. Found by
+     * the e2e on 2026-12-21.
      */
-    const line = `start "${title.replace(/"/g, '')}" /wait "${binary.path}" auth login`
+    const line = `start "${title.replace(/"/g, '')}" /wait cmd.exe /d /c "${binary.path}" auth login`
     /** @type {import('node:child_process').ChildProcess} */
     let window
     try {
