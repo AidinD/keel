@@ -47,6 +47,7 @@ not a total.
 | `keel/storage` | Atomic writes that survive Dropbox, BOM-safe JSON reads, data-dir resolution | runtime |
 | `keel/secret` | One unsynced file of credentials, read-only, permissioned per app | runtime |
 | `keel/claude` | One structured question to Claude Code, on its own sign-in - no API key | runtime |
+| `keel/commitments` | Which cards on the Jot board count as coming due: one rule for every app that asks | runtime |
 | `keel/whisper` | Finds whisper.cpp and its models outside every repo, and runs a transcription | runtime |
 | `keel/diarize` | Finds the voice models beside whisper's, configures sherpa-onnx, and gives whisper's segments to the voices | runtime |
 

@@ -2,6 +2,16 @@
 
 Newest first. Each entry records the decision, what else was considered, and why.
 
+## 2026-12-22 - `commitments`: which Jot cards are coming due is one rule, not one per app
+
+Brief had the rule for its morning section, and Pip needs the same answer all day.
+
+**Moved, not copied.** `candidatesFromJot`, the window of three days ahead, the seven days late, the file read and the day arithmetic under them left Brief with their tests. Brief and Pip import them.
+
+**This is a rule, where the rest of keel is plumbing.** It is here because two apps disagreeing about "due soon" is a fault nobody would see, only feel. What stays in each app is what it does with the answer: Brief caps and orders it against the calendar and Slack, Pip picks one.
+
+**Considered and rejected:** Pip depending on Brief - the packaged app would carry a second app to reach forty lines. Brief writing its Jot result to a file for Pip - it would be as old as the morning, and the board is a local file that can simply be read again.
+
 ## 2026-11-16 - `diarize`: where the voice models are, and how voices meet whisper's words
 
 Nib imports meetings recorded on a phone - one microphone, so the channel trick that labels its own recordings cannot work - and separates the voices locally with sherpa-onnx. Nib's DECISIONS.md has the comparison of engines and embedding models and the measurements.
